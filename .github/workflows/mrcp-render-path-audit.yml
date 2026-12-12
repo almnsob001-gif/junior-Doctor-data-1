@@ -1,0 +1,255 @@
+name: MRCP supplementary render-path and glyph audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  supplementary-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Download and verify the original release
+        env:
+          ASSET_URL: https://github.com/almnsob001-gif/junior-Doctor-data-1/releases/download/v1.0/MRCP.Q.Banks.2026.-.2027.html
+          EXPECTED_SHA256: 0a6ad30998da95d48d43c08c559821f09a79cc37b778690af4e10fe8bb72a16b
+        run: |
+          python - <<'PY'
+          import hashlib, os, urllib.request
+          h=hashlib.sha256(); total=0
+          req=urllib.request.Request(os.environ["ASSET_URL"],headers={"User-Agent":"MedVault-MRCP-Supplementary-Audit/1.0"})
+          with urllib.request.urlopen(req,timeout=300) as r, open("source.html","wb") as f:
+              while True:
+                  b=r.read(1024*1024)
+                  if not b: break
+                  f.write(b); h.update(b); total+=len(b)
+          print("Downloaded bytes:",total)
+          print("SHA256:",h.hexdigest())
+          if h.hexdigest().lower()!=os.environ["EXPECTED_SHA256"].lower():
+              raise SystemExit("STOP: original release SHA-256 mismatch")
+          print("SOURCE INTEGRITY: PASS")
+          PY
+
+      - name: Audit flagged questions, embedded references, glyph atlases and runtime
+        run: |
+          cat > supplementary_audit.py <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from collections import Counter
+          import base64, csv, gzip, hashlib, json, re
+
+          OUT=Path("supplementary"); OUT.mkdir(exist_ok=True)
+          SRC=Path("source.html")
+          ALPHABET="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;:=>?@^_"+chr(96)+"{|}~"
+          REV={c:i for i,c in enumerate(ALPHABET)}
+
+          def decode85(s):
+              s=s.strip()
+              if len(s)%5==1: raise ValueError("invalid base85 length")
+              out=bytearray()
+              for p in range(0,len(s),5):
+                  n=min(5,len(s)-p); v=0
+                  for j in range(5):
+                      ch=s[p+j] if j<n else "~"
+                      if ch not in REV: raise ValueError("invalid base85 character")
+                      v=v*85+REV[ch]
+                  if v>0xffffffff: raise ValueError("base85 overflow")
+                  for j in range(n-1): out.append((v>>(24-8*j))&255)
+              return bytes(out)
+
+          def decode_payload(s):
+              enc=(s.get("enc") or "").lower(); body=s["body"].strip()
+              if enc in ("","b85","base85"): raw=decode85(body)
+              elif enc in ("b64","base64"): raw=base64.b64decode("".join(body.split()))
+              else: raise ValueError("unsupported encoding "+enc)
+              return json.loads(gzip.decompress(raw).decode("utf-8"))
+
+          class ScriptParser(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=False); self.cur=None; self.scripts=[]
+              def handle_starttag(self,t,a):
+                  if t.lower()=="script":
+                      d=dict(a); sid=d.get("id","")
+                      self.cur={"id":sid,"enc":d.get("data-encoding",""),"mime":d.get("data-mime",""),"parts":[]}
+              def handle_data(self,x):
+                  if self.cur is not None:self.cur["parts"].append(x)
+              def handle_endtag(self,t):
+                  if t.lower()=="script" and self.cur is not None:
+                      z=self.cur; self.cur=None; z["body"]="".join(z.pop("parts")).strip(); self.scripts.append(z)
+
+          parser=ScriptParser()
+          with SRC.open("r",encoding="utf-8",errors="replace") as f:
+              while True:
+                  b=f.read(1024*1024)
+                  if not b:break
+                  parser.feed(b)
+          parser.close()
+          scripts=parser.scripts
+          data_scripts=[s for s in scripts if s["id"].startswith("data-")]
+          asset_scripts=[s for s in scripts if s["id"].startswith("asset-")]
+          runtime_scripts=[s for s in scripts if not s["id"].startswith(("data-","asset-"))]
+          runtime="\n\n".join(s["body"] for s in runtime_scripts)
+          (OUT/"MRCP_RUNTIME_RENDER_PATH.js").write_text(runtime,encoding="utf-8")
+
+          decoded=[]; data_errors=[]
+          for s in data_scripts:
+              try:
+                  obj=decode_payload(s)
+                  if isinstance(obj,dict): decoded.append((s["id"],obj))
+                  else: data_errors.append({"chunk":s["id"],"error":"root JSON is not object"})
+              except Exception as e:data_errors.append({"chunk":s["id"],"error":str(e)})
+
+          asset_ids={s["id"] for s in asset_scripts}
+          data_asset_keys=set()
+          for cid,obj in decoded:
+              keys=obj.get("assetKeys",[])
+              if isinstance(keys,list): data_asset_keys.update(str(x) for x in keys)
+
+          def walk(value,path="$"):
+              if isinstance(value,dict):
+                  for k,v in value.items(): yield from walk(v,path+"."+str(k))
+              elif isinstance(value,list):
+                  for i,v in enumerate(value): yield from walk(v,f"{path}[{i}]")
+              else: yield path,value
+
+          def scalar_strings(value,path="$"):
+              for p,v in walk(value,path):
+                  if isinstance(v,str): yield p,v
+
+          asset_token_re=re.compile(r"(?<![A-Za-z0-9_-])(?:asset-)?master-[A-Za-z0-9_-]{8,}|(?<![A-Za-z0-9_-])asset-[A-Za-z0-9_-]{8,}")
+          src_re=re.compile(r"""(?:src|href)\s*=\s*["']([^"']+)["']""",re.I)
+          css_re=re.compile(r"""url\(\s*["']?([^)"']+)""",re.I)
+          glyph_re=re.compile(r"(?:glyph|atlas)[A-Za-z0-9_:-]{2,}",re.I)
+
+          flagged=[]; all_questions=0; image_ref_rows=[]; html_img_rows=[]
+          glyph_summaries=[]; glyph_refs=[]; field_stats=Counter(); root_stats=Counter()
+          unresolved_counter=Counter(); q_img_total=0
+          for chunk,obj in decoded:
+              root_stats.update(obj.keys())
+              qs=obj.get("questions",[])
+              if not isinstance(qs,list): continue
+              for qi,q in enumerate(qs):
+                  if not isinstance(q,dict):continue
+                  all_questions+=1; field_stats.update(q.keys())
+                  qid=str(q.get("id",""))
+                  if "review_image_missing" in q:
+                      flag_value=q.get("review_image_missing")
+                      imgs=q.get("imgs",[])
+                      if imgs is None:imgs=[]
+                      if not isinstance(imgs,list):imgs=[imgs]
+                      flagged.append({
+                        "chunk":chunk,"question_index":qi,"question_id":qid,
+                        "review_image_missing_value":flag_value,
+                        "review_image_missing_type":type(flag_value).__name__,
+                        "imgs_count":len(imgs),"imgs":imgs,"overlap_q_imgs":bool(imgs),
+                        "question_text":str(q.get("q",""))[:500],
+                        "explanation_fields_present":[k for k in ("e","eh","sourceExplanation","mergedExplanationHtml","g","gh") if q.get(k)]
+                      })
+                  imgs=q.get("imgs",[])
+                  if imgs is None:imgs=[]
+                  if not isinstance(imgs,list):imgs=[imgs]
+                  q_img_total+=len(imgs)
+                  for field_path,text in scalar_strings(q):
+                      for match in asset_token_re.finditer(text):
+                          token=match.group(0)
+                          bare=token[6:] if token.startswith("asset-") else token
+                          candidates=[token,"asset-"+bare,bare]
+                          resolved=next((c for c in candidates if c in asset_ids),None)
+                          status="RESOLVED_TO_ASSET_SCRIPT" if resolved else ("KEY_MATCHES_DATA_ASSETKEY_ONLY" if bare in data_asset_keys else "UNRESOLVED_TOKEN")
+                          image_ref_rows.append({"chunk":chunk,"question_id":qid,"field_path":field_path,"token":token,"resolved_asset_script_id":resolved,"status":status})
+                          unresolved_counter[status]+=1
+                      for m in src_re.finditer(text):
+                          val=m.group(1).strip()
+                          if val.lower().startswith(("data:image/","http://","https://","blob:")) or re.search(r"\.(png|jpe?g|gif|webp|svg)(?:[?#].*)?$",val,re.I):
+                              html_img_rows.append({"chunk":chunk,"question_id":qid,"field_path":field_path,"attribute_value":val[:1000],"kind":"html_src_or_href"})
+                      for m in css_re.finditer(text):
+                          val=m.group(1).strip()
+                          if val.lower().startswith(("data:image/","http://","https://")) or re.search(r"\.(png|jpe?g|gif|webp|svg)(?:[?#].*)?$",val,re.I):
+                              html_img_rows.append({"chunk":chunk,"question_id":qid,"field_path":field_path,"attribute_value":val[:1000],"kind":"css_url"})
+                  for pos,ref in enumerate(imgs):
+                      r=str(ref); candidates=[r,"asset-"+r,r[6:] if r.startswith("asset-") else r]
+                      resolved=next((c for c in candidates if c in asset_ids),None)
+                      image_ref_rows.append({"chunk":chunk,"question_id":qid,"field_path":"$.imgs["+str(pos)+"]","token":r,"resolved_asset_script_id":resolved,"status":"RESOLVED_TO_ASSET_SCRIPT" if resolved else ("KEY_MATCHES_DATA_ASSETKEY_ONLY" if r in data_asset_keys else "UNRESOLVED_TOKEN")})
+
+              for root_key in ("glyphAtlases","glyphs","glyph_atlas_version"):
+                  if root_key in obj:
+                      val=obj[root_key]
+                      glyph_summaries.append({"chunk":chunk,"root_key":root_key,"type":type(val).__name__,"count":len(val) if isinstance(val,(dict,list,str)) else None,"sample":json.dumps(val,ensure_ascii=False)[:6000]})
+                      for p,v in scalar_strings(val,"$."+root_key):
+                          if asset_token_re.search(v) or glyph_re.search(v):
+                              glyph_refs.append({"chunk":chunk,"field_path":p,"value":v[:1000]})
+
+          terms=["assetURI","currentData.assets","data.assets","new Proxy","Proxy(","glyphAtlases","glyphs","glyphSVG","glyph","questionImages","q.imgs","innerHTML","DOMParser","sanitize","createElement('img')","createElement(""img"")","loading='lazy'"]
+          runtime_windows=[]
+          for term in terms:
+              for m in list(re.finditer(re.escape(term),runtime,re.I))[:30]:
+                  runtime_windows.append({"term":term,"offset":m.start(),"context":runtime[max(0,m.start()-1100):min(len(runtime),m.start()+2300)]})
+
+          def write_csv(name,rows):
+              if not rows:return
+              keys=list(dict.fromkeys(k for r in rows for k in r.keys()))
+              with (OUT/name).open("w",newline="",encoding="utf-8-sig") as f:
+                  w=csv.DictWriter(f,fieldnames=keys);w.writeheader()
+                  for r in rows:
+                      w.writerow({k:json.dumps(v,ensure_ascii=False) if isinstance(v,(dict,list,bool)) else v for k,v in r.items()})
+
+          write_csv("MRCP_REVIEW_IMAGE_MISSING_FLAGS.csv",flagged)
+          write_csv("MRCP_ALL_QUESTION_IMAGE_REFERENCES.csv",image_ref_rows)
+          write_csv("MRCP_EXPLANATION_HTML_IMAGE_REFERENCES.csv",html_img_rows)
+          write_csv("MRCP_GLYPH_ATLAS_STRUCTURE.csv",glyph_summaries)
+          write_csv("MRCP_GLYPH_AND_ATLAS_REFERENCES.csv",glyph_refs)
+
+          summary={
+            "source_bytes":SRC.stat().st_size,"source_sha256":hashlib.sha256(SRC.read_bytes()).hexdigest(),
+            "script_tags":len(scripts),"data_chunks_found":len(data_scripts),"data_chunks_decoded":len(decoded),"data_chunk_errors":data_errors,
+            "questions_scanned":all_questions,"review_image_missing_field_count":len(flagged),
+            "review_image_missing_value_frequency":dict(Counter(str(x["review_image_missing_value"]) for x in flagged)),
+            "flagged_questions_with_q_imgs":sum(1 for x in flagged if x["overlap_q_imgs"]),
+            "flagged_questions_without_q_imgs":sum(1 for x in flagged if not x["overlap_q_imgs"]),
+            "q_imgs_reference_count":q_img_total,"all_question_asset_token_reference_rows":len(image_ref_rows),
+            "asset_token_resolution_status":dict(unresolved_counter),"html_or_css_image_reference_rows":len(html_img_rows),
+            "glyph_structure_records":len(glyph_summaries),"glyph_reference_records":len(glyph_refs),
+            "glyph_root_key_presence":dict(Counter(x["root_key"] for x in glyph_summaries)),
+            "question_field_frequency":dict(field_stats),"chunk_root_field_frequency":dict(root_stats),
+            "runtime_script_count":len(runtime_scripts),"runtime_windows":runtime_windows,
+            "limitations":[
+              "Static source audit only: this workflow does not claim successful rendering in a real browser.",
+              "An asset-like token is classified as resolved only when it matches an actual asset script ID; a data asset key alone is not proof of a renderable asset.",
+              "HTML/CSS image references are extracted from string fields; dynamically constructed URLs require runtime execution to prove.",
+              "The original release is verified by SHA-256 and is not modified."
+            ]
+          }
+          (OUT/"MRCP_SUPPLEMENTARY_AUDIT.json").write_text(json.dumps(summary,ensure_ascii=False,indent=2),encoding="utf-8")
+          lines=[
+            "MRCP SUPPLEMENTARY RENDER-PATH AND GLYPH AUDIT","="*78,
+            "Source SHA256: "+summary["source_sha256"],
+            "Data chunks: "+str(len(data_scripts))+" found / "+str(len(decoded))+" decoded / "+str(len(data_errors))+" errors",
+            "Questions scanned: "+str(all_questions),
+            "review_image_missing field records: "+str(len(flagged)),
+            "Flagged with q.imgs: "+str(summary["flagged_questions_with_q_imgs"]),
+            "Flagged without q.imgs: "+str(summary["flagged_questions_without_q_imgs"]),
+            "review_image_missing values: "+json.dumps(summary["review_image_missing_value_frequency"],ensure_ascii=False),
+            "All question image-reference rows: "+str(len(image_ref_rows)),
+            "Asset token resolution: "+json.dumps(summary["asset_token_resolution_status"],ensure_ascii=False),
+            "HTML/CSS image references in question strings: "+str(len(html_img_rows)),
+            "Glyph structure records: "+str(len(glyph_summaries)),
+            "Glyph/atlas references: "+str(len(glyph_refs)),
+            "Glyph roots: "+json.dumps(summary["glyph_root_key_presence"],ensure_ascii=False),
+            "Runtime script count: "+str(len(runtime_scripts)),
+            "","See CSV files for exact records and MRCP_RUNTIME_RENDER_PATH.js for the full inline runtime source.","","LIMITATIONS"
+          ]+["- "+x for x in summary["limitations"]]
+          (OUT/"MRCP_SUPPLEMENTARY_AUDIT.txt").write_text("\n".join(lines),encoding="utf-8")
+          print("\n".join(lines))
+          print("SUPPLEMENTARY AUDIT COMPLETED")
+          PY
+          python supplementary_audit.py
+
+      - name: Upload supplementary audit outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: mrcp-supplementary-render-path-audit
+          path: supplementary/
+          if-no-files-found: error
+          retention-days: 30
