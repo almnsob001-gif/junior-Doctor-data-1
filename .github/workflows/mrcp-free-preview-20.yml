@@ -2,9 +2,6 @@ name: Build MRCP 20-question free preview
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.github/workflows/mrcp-free-preview-20.yml'
 
 permissions:
   contents: write
