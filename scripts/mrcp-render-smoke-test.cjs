@@ -95,8 +95,8 @@ const report = {
                 rectWidth: Math.round(r.width), rectHeight: Math.round(r.height), alt: el.alt || '' });
             }
             const bg = getComputedStyle(el).backgroundImage;
-            if (bg && bg !== 'none' && /url\\(/i.test(bg)) {
-              const urls = [...bg.matchAll(/url\\((['"]?)(.*?)\\1\\)/g)].map(m => m[2]);
+            if (bg && bg !== 'none' && /url\(/i.test(bg)) {
+              const urls = [...bg.matchAll(/url\((['"]?)(.*?)\1\)/g)].map(m => m[2]);
               for (const url of urls) {
                 const loaded = await new Promise(resolve => {
                   const im = new Image(); im.onload = () => resolve({ ok: true, width: im.naturalWidth, height: im.naturalHeight });
@@ -105,7 +105,7 @@ const report = {
                 });
                 if (loaded.ok && loaded.width >= 100 && loaded.height >= 60) visuals.push({
                   type: 'css-background', src: url.slice(0, 140), width: loaded.width, height: loaded.height,
-                  rectWidth: Math.round(r.width), rectHeight: Math.round(r.height), element: tag + (el.id ? '#' + el.id : '') + (typeof el.className === 'string' && el.className ? '.' + el.className.trim().replace(/\\s+/g, '.') : '')
+                  rectWidth: Math.round(r.width), rectHeight: Math.round(r.height), element: tag + (el.id ? '#' + el.id : '') + (typeof el.className === 'string' && el.className ? '.' + el.className.trim().replace(/\s+/g, '.') : '')
                 });
               }
             }
