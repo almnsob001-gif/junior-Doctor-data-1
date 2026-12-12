@@ -135,6 +135,7 @@ jobs:
                       if not ok:note="coordinates outside atlas or invalid atlas"
                   else:note="invalid glyph spec"
                   glyph_rows.append({"chunk":cid,"glyph_id":str(gid),"atlas_index":ai,"atlas_key":str(ats[ai].get("key","")) if isinstance(ai,int) and 0<=ai<len(ats) and isinstance(ats[ai],dict) else "","bounds_valid":ok,"note":note})
+              qcount += len(obj.get("questions") or [])
               # Search every question and every root value for actual HTML data-asset references.
               def walk(v,path):
                   global token_count,matched_token_count
@@ -147,7 +148,7 @@ jobs:
                           tag=m.group(0)
                           if "source-token" in tag or "data-asset" in tag:
                               token_count+=1
-                              km=re.search(r'(?i)data-asset\s*=\s*["\\']([^"\\']+)["\\']',tag)
+                              km=re.search("data-asset=[\\\"']([^\\\"']+)[\\\"']",tag,re.I)
                               key=km.group(1) if km else ""
                               known=key in gs
                               if known:matched_token_count+=1
