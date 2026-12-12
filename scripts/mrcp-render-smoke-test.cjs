@@ -53,7 +53,7 @@ const report = {
             const base = { bankKey: bank.key, module, questionId: q.id, question: String(q.q || q.qh || '').replace(/<[^>]*>/g, ' ').slice(0, 180), hasExplanation: Boolean((q.e || []).some(x => String(x || '').trim()) || q.eh || q.mergedExplanationHtml) };
             if (!found.questionImage && Array.isArray(q.imgs) && q.imgs.length) found.questionImage = { ...base, imageKeys: q.imgs.slice(0, 5) };
             const htmls = [...(q.eh || []), q.mergedExplanationHtml || '', q.qh || '', ...(q.oh || [])].filter(x => typeof x === 'string');
-            if (!found.explanationImage && htmls.some(x => /<img\\b/i.test(x))) found.explanationImage = { ...base, htmlImageCount: htmls.reduce((n, x) => n + ((x.match(/<img\\b/gi) || []).length), 0) };
+            if (!found.explanationImage && htmls.some(x => /<img\b/i.test(x))) found.explanationImage = { ...base, htmlImageCount: htmls.reduce((n, x) => n + ((x.match(/<img\b/gi) || []).length), 0) };
             if (!found.richExplanation && (q.mergedExplanationHtml || '').trim()) found.richExplanation = { ...base, mergedExplanationHtml: true };
             if (found.questionImage && found.explanationImage && found.richExplanation) return found;
           }
