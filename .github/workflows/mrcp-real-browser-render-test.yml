@@ -1,0 +1,47 @@
+name: MRCP actual browser rendering test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Download and verify original MRCP HTML
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 2 \
+            "https://github.com/almnsob001-gif/junior-Doctor-data-1/releases/download/v1.0/MRCP.Q.Banks.2026.-.2027.html" \
+            -o /tmp/mrcp-original.html
+          echo "0a6ad30998da95d48d43c08c559821f09a79cc37b778690af4e10fe8bb72a16b  /tmp/mrcp-original.html" | sha256sum -c -
+          stat -c 'HTML_BYTES=%s' /tmp/mrcp-original.html
+      - name: Install Chromium automation
+        run: |
+          npm init -y
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+      - name: Serve original HTML
+        run: |
+          python3 -m http.server 8765 --directory /tmp >/tmp/mrcp-http.log 2>&1 &
+          echo $! >/tmp/mrcp-http.pid
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8765/mrcp-original.html >/dev/null; then exit 0; fi
+            sleep 1
+          done
+          cat /tmp/mrcp-http.log
+          exit 1
+      - name: Run real browser rendering checks
+        run: node scripts/mrcp-render-smoke-test.cjs
+      - name: Upload screenshots and test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mrcp-real-browser-render-test
+          path: mrcp-render-test-output/
+          if-no-files-found: warn
+          retention-days: 14
