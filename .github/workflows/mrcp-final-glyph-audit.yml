@@ -1,0 +1,183 @@
+name: MRCP final glyph atlas and rendering dependency audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  glyph-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Install image validation dependency
+        run: python -m pip install --quiet Pillow
+
+      - name: Download and verify original release
+        env:
+          ASSET_URL: https://github.com/almnsob001-gif/junior-Doctor-data-1/releases/download/v1.0/MRCP.Q.Banks.2026.-.2027.html
+          EXPECTED_SHA256: 0a6ad30998da95d48d43c08c559821f09a79cc37b778690af4e10fe8bb72a16b
+        run: |
+          python - <<'PY'
+          import hashlib,os,urllib.request
+          h=hashlib.sha256();n=0
+          req=urllib.request.Request(os.environ["ASSET_URL"],headers={"User-Agent":"MedVault-MRCP-Glyph-Audit/1.0"})
+          with urllib.request.urlopen(req,timeout=300) as r,open("source.html","wb") as f:
+              while True:
+                  b=r.read(1048576)
+                  if not b:break
+                  f.write(b);h.update(b);n+=len(b)
+          print("bytes",n,"sha256",h.hexdigest())
+          if h.hexdigest()!=os.environ["EXPECTED_SHA256"]:raise SystemExit("SOURCE HASH MISMATCH")
+          PY
+
+      - name: Extract complete glyph, atlas, question and asset inventories
+        run: |
+          cat > audit.py <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from collections import Counter
+          from io import BytesIO
+          import base64,gzip,json,re,csv,hashlib
+          from PIL import Image
+          OUT=Path("audit");OUT.mkdir()
+          A="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;:=>?@^_"+chr(96)+"{|}~"
+          R={c:i for i,c in enumerate(A)}
+          def b85(s):
+              s=s.strip();o=bytearray()
+              if len(s)%5==1:raise ValueError("invalid base85 length")
+              for p in range(0,len(s),5):
+                  n=min(5,len(s)-p);v=0
+                  for j in range(5):
+                      c=s[p+j] if j<n else "~"
+                      if c not in R:raise ValueError("invalid base85 character")
+                      v=v*85+R[c]
+                  if v>0xffffffff:raise ValueError("base85 overflow")
+                  for j in range(n-1):o.append((v>>(24-8*j))&255)
+              return bytes(o)
+          def unpack(s,e):
+              return base64.b64decode("".join(s.split())) if (e or "").lower() in ("b64","base64") else b85(s)
+          class P(HTMLParser):
+              def __init__(self):super().__init__(convert_charrefs=False);self.cur=None;self.items=[]
+              def handle_starttag(self,t,a):
+                  if t.lower()=="script":
+                      d=dict(a);sid=d.get("id","")
+                      if sid.startswith(("data-","asset-")):self.cur={"id":sid,"enc":d.get("data-encoding",""),"buf":[]}
+              def handle_data(self,x):
+                  if self.cur is not None:self.cur["buf"].append(x)
+              def handle_endtag(self,t):
+                  if t.lower()=="script" and self.cur is not None:
+                      z=self.cur;self.cur=None;z["body"]="".join(z.pop("buf")).strip();self.items.append(z)
+          p=P()
+          with open("source.html",encoding="utf-8",errors="replace") as f:
+              while True:
+                  s=f.read(1048576)
+                  if not s:break
+                  p.feed(s)
+          p.close()
+          ds=[x for x in p.items if x["id"].startswith("data-")]
+          ass=[x for x in p.items if x["id"].startswith("asset-")]
+          asset_ids={x["id"] for x in ass};asset_info={}
+          for x in ass:
+              try:
+                  raw=unpack(x["body"],x["enc"]);z={"asset_script_id":x["id"],"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),"decode":"PASS"}
+                  try:
+                      im=Image.open(BytesIO(raw));z.update({"format":im.format,"width":im.width,"height":im.height});im.verify();z["image_validation"]="PASS"
+                  except Exception as e:z["image_validation"]="FAIL";z["image_error"]=str(e)
+                  asset_info[x["id"]]=z
+              except Exception as e:asset_info[x["id"]]={"asset_script_id":x["id"],"decode":"FAIL","error":str(e)}
+          chunks=[];errors=[]
+          for x in ds:
+              try:chunks.append((x["id"],json.loads(gzip.decompress(unpack(x["body"],x["enc"])).decode("utf-8"))))
+              except Exception as e:errors.append({"chunk":x["id"],"error":str(e)})
+          atl=[];gly=[];uses=[];questions=[];chunkrows=[];usage=Counter();qcount=0;missingflags=0
+          hx=re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{24}(?![0-9a-f])")
+          for cid,o in chunks:
+              aks=set(map(str,o.get("assetKeys") or []))
+              ats=o.get("glyphAtlases") or []
+              if isinstance(ats,dict):ats=list(ats.values())
+              if not isinstance(ats,list):ats=[]
+              gs=o.get("glyphs") or {}
+              if not isinstance(gs,dict):gs={}
+              akeys={}
+              for i,a in enumerate(ats):
+                  if not isinstance(a,dict):continue
+                  k=str(a.get("key",""));sid="asset-"+k;inf=asset_info.get(sid,{})
+                  akeys[i]=k
+                  atl.append({"chunk":cid,"atlas_index":i,"key":k,"width":a.get("width"),"height":a.get("height"),"asset_script_id":sid,"script_present":sid in asset_ids,"assetKeys_match":k in aks or sid in aks,"decode":inf.get("decode","MISSING"),"image_validation":inf.get("image_validation",""),"image_format":inf.get("format",""),"image_width":inf.get("width"),"image_height":inf.get("height"),"asset_bytes":inf.get("bytes")})
+              for gid,spec in gs.items():
+                  ai=x=y=w=h=None;ok=False;note=""
+                  if isinstance(spec,list) and len(spec)>=5:
+                      try:ai=int(spec[0]);x,y,w,h=map(float,spec[1:5]);ok=0<=ai<len(ats)
+                      except Exception:note="malformed glyph coordinates"
+                  else:note="not [atlasIndex,x,y,w,h]"
+                  a=ats[ai] if ok else None
+                  if ok and isinstance(a,dict):
+                      aw=float(a.get("width",0));ah=float(a.get("height",0))
+                      if min(x,y,w,h)<0 or w<=0 or h<=0 or x+w>aw+.01 or y+h>ah+.01:ok=False;note="rectangle outside atlas bounds"
+                  elif ok:ok=False;note="atlas entry malformed"
+                  k=str(a.get("key","")) if isinstance(a,dict) else ""
+                  gly.append({"chunk":cid,"glyph_id":str(gid),"spec":json.dumps(spec,separators=(",",":")),"atlas_index":ai,"atlas_key":k,"asset_script_id":"asset-"+k if k else "","bounds_validation":"PASS" if ok else "FAIL","note":note})
+              qs=o.get("questions") or []
+              if not isinstance(qs,list):qs=[]
+              qcount+=len(qs)
+              for qi,q in enumerate(qs):
+                  if not isinstance(q,dict):continue
+                  if q.get("review_image_missing") is True:missingflags+=1
+                  questions.append({"chunk":cid,"question_index":qi,"question_id":q.get("id"),"review_image_missing":q.get("review_image_missing",False),"imgs":json.dumps(q.get("imgs",[]),ensure_ascii=False),"g":json.dumps(q.get("g",[]),ensure_ascii=False)[:4000],"gh":json.dumps(q.get("gh",[]),ensure_ascii=False)[:4000]})
+              def walk(v,path):
+                  if isinstance(v,dict):
+                      for k,z in v.items():walk(z,path+"."+str(k))
+                  elif isinstance(v,list):
+                      for i,z in enumerate(v):walk(z,path+"["+str(i)+"]")
+                  elif isinstance(v,str):
+                      ids=set(hx.findall(v))
+                      ids.update(re.findall(r'(?i)(?:data-asset|source-token|glyph)\s*[=:]\s*["\']?([0-9a-f]{24})',v))
+                      for gid in ids:
+                          if gid in gs:
+                              sp=gs[gid];ai=sp[0] if isinstance(sp,list) and sp else None
+                              usage[gid]+=1;uses.append({"chunk":cid,"field_path":path,"glyph_id":gid,"atlas_index":ai,"atlas_key":akeys.get(ai,"") if isinstance(ai,int) else ""})
+              walk(qs,"questions")
+              for k in ("sourceExplanation","mergedExplanationHtml","sourceNotes","explanations","notes","questionHtml"):
+                  if k in o:walk(o[k],k)
+              chunkrows.append({"chunk":cid,"assetKeys_count":len(aks),"glyphAtlases_count":len(ats),"glyphs_count":len(gs),"questions_count":len(qs),"root_keys":",".join(sorted(o.keys()))})
+          def write(name,rows):
+              if rows:
+                  with (OUT/name).open("w",newline="",encoding="utf-8-sig") as f:
+                      w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
+          write("MRCP_GLYPH_ATLAS_COMPLETE.csv",atl);write("MRCP_GLYPH_DICTIONARY_COMPLETE.csv",gly)
+          write("MRCP_GLYPH_USAGE_COMPLETE.csv",uses);write("MRCP_QUESTION_FLAGS_AND_GLYPH_FIELDS.csv",questions)
+          write("MRCP_ASSET_VALIDATION_COMPLETE.csv",list(asset_info.values()));write("MRCP_CHUNK_GLYPH_SUMMARY.csv",chunkrows)
+          html=Path("source.html").read_text(encoding="utf-8",errors="replace")
+          runtime="\n".join(re.findall(r"<script\b(?![^>]*\bid=[\"'](?:data-|asset-))[^>]*>(.*?)</script\s*>",html,re.I|re.S))
+          (OUT/"MRCP_GLYPH_RUNTIME_SOURCE.js").write_text(runtime,encoding="utf-8")
+          windows=[]
+          for term in ("glyphSVG","glyphAtlases","source-token","data-asset","assetURI","currentData.assets","Missing source glyph image"):
+              for m in list(re.finditer(re.escape(term),runtime,re.I))[:50]:
+                  windows.append({"term":term,"offset":m.start(),"context":runtime[max(0,m.start()-1000):m.start()+2200]})
+          (OUT/"MRCP_GLYPH_RUNTIME_WINDOWS.json").write_text(json.dumps(windows,ensure_ascii=False,indent=2))
+          miss=[r for r in atl if not r["script_present"]]
+          bad=[r for r in atl if r["script_present"] and (r["decode"]!="PASS" or r["image_validation"]!="PASS")]
+          badglyph=[r for r in gly if r["bounds_validation"]!="PASS"]
+          summary={"source_bytes":Path("source.html").stat().st_size,"source_sha256":hashlib.sha256(Path("source.html").read_bytes()).hexdigest(),"data_chunks_found":len(ds),"data_chunks_decoded":len(chunks),"data_chunk_errors":errors,"asset_scripts_found":len(ass),"asset_scripts_decoded":sum(v.get("decode")=="PASS" for v in asset_info.values()),"asset_image_validation_failures":sum(v.get("image_validation")=="FAIL" for v in asset_info.values()),"questions_scanned":qcount,"review_image_missing_true":missingflags,"atlas_records":len(atl),"unique_atlas_keys":len(set(r["key"] for r in atl)),"atlas_script_missing_count":len(miss),"atlas_asset_invalid_count":len(bad),"glyph_dictionary_entries":len(gly),"glyph_entries_invalid_spec_or_bounds":len(badglyph),"glyph_ids_found_in_scanned_question_explanation_strings":len(usage),"glyph_usage_occurrences":sum(usage.values()),"glyph_dictionary_entries_not_found_in_scanned_strings":sum(r["glyph_id"] not in usage for r in gly),"glyph_usage_rows":len(uses),"runtime_source_bytes":len(runtime)}
+          (OUT/"MRCP_FINAL_GLYPH_AUDIT.json").write_text(json.dumps(summary,ensure_ascii=False,indent=2))
+          lines=["MRCP FINAL GLYPH / ATLAS AUDIT","="*70]+[f"{k}: {json.dumps(v,ensure_ascii=False)}" for k,v in summary.items()]
+          lines+=["","MISSING ATLAS SCRIPT REFERENCES"]+[json.dumps(r,ensure_ascii=False) for r in miss]
+          lines+=["","INVALID ATLAS ASSETS"]+[json.dumps(r,ensure_ascii=False) for r in bad]
+          lines+=["","INVALID GLYPH SPECS"]+[json.dumps(r,ensure_ascii=False) for r in badglyph[:1000]]
+          lines+=["","Scope: complete static source/data/asset dependency validation. It does not claim a browser visual-rendering test."]
+          (OUT/"MRCP_FINAL_GLYPH_AUDIT.txt").write_text("\n".join(lines),encoding="utf-8")
+          print("\n".join(lines[:30]))
+          if errors:raise SystemExit("Data chunk decode errors exist; inspect artifact.")
+          print("FINAL GLYPH AUDIT PASS")
+          PY
+          python audit.py
+
+      - name: Upload complete final audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: mrcp-final-glyph-audit
+          path: audit/
+          if-no-files-found: error
+          retention-days: 30
