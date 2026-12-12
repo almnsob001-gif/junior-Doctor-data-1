@@ -76,12 +76,68 @@ const report = {
         renderQuestion(i, false, false);
       }, { key: candidate.bankKey, module: candidate.module, id: candidate.questionId });
 
-      const before = await page.evaluate(() => ({
-        question: document.querySelector('#qBody')?.innerText?.slice(0, 180),
-        options: document.querySelectorAll('#optionsBox .opt').length,
-        questionImages: [...document.querySelectorAll('img')].filter(img => { const r = img.getBoundingClientRect(); const s = getComputedStyle(img); return img.complete && img.naturalWidth >= 100 && img.naturalHeight >= 100 && r.width >= 100 && r.height >= 100 && s.display !== 'none' && s.visibility !== 'hidden'; }).map(img => ({ src: (img.currentSrc || img.src || '').slice(0, 100), complete: img.complete, width: img.naturalWidth, height: img.naturalHeight, rectWidth: Math.round(img.getBoundingClientRect().width), rectHeight: Math.round(img.getBoundingClientRect().height), alt: img.alt || '' })),
-        sourceNotice: document.querySelector('#questionImages .source-notice')?.textContent || null
-      }));
+      const before = await page.evaluate(async () => {
+        const root = document.querySelector('#questionCard') || document.querySelector('#qBody') || document.querySelector('#workspace');
+        const visible = el => {
+          const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+          return r.width >= 100 && r.height >= 60 && s.display !== 'none' &&
+            s.visibility !== 'hidden' && Number(s.opacity || 1) > 0 &&
+            r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+        };
+        const visuals = [];
+        if (root) {
+          for (const el of [root, ...root.querySelectorAll('*')]) {
+            if (!visible(el)) continue;
+            const r = el.getBoundingClientRect(), tag = el.tagName.toLowerCase();
+            if (tag === 'img' && el.complete && el.naturalWidth >= 100 && el.naturalHeight >= 60) {
+              visuals.push({ type: 'img', src: (el.currentSrc || el.src || '').slice(0, 140),
+                width: el.naturalWidth, height: el.naturalHeight,
+                rectWidth: Math.round(r.width), rectHeight: Math.round(r.height), alt: el.alt || '' });
+            }
+            const bg = getComputedStyle(el).backgroundImage;
+            if (bg && bg !== 'none' && /url\\(/i.test(bg)) {
+              const urls = [...bg.matchAll(/url\\((['"]?)(.*?)\\1\\)/g)].map(m => m[2]);
+              for (const url of urls) {
+                const loaded = await new Promise(resolve => {
+                  const im = new Image(); im.onload = () => resolve({ ok: true, width: im.naturalWidth, height: im.naturalHeight });
+                  im.onerror = () => resolve({ ok: false, width: 0, height: 0 }); im.src = url;
+                  if (im.complete && im.naturalWidth) resolve({ ok: true, width: im.naturalWidth, height: im.naturalHeight });
+                });
+                if (loaded.ok && loaded.width >= 100 && loaded.height >= 60) visuals.push({
+                  type: 'css-background', src: url.slice(0, 140), width: loaded.width, height: loaded.height,
+                  rectWidth: Math.round(r.width), rectHeight: Math.round(r.height), element: tag + (el.id ? '#' + el.id : '') + (typeof el.className === 'string' && el.className ? '.' + el.className.trim().replace(/\\s+/g, '.') : '')
+                });
+              }
+            }
+            if (tag === 'svg') {
+              const imageNode = el.querySelector('image');
+              const href = imageNode?.getAttribute('href') || imageNode?.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
+              if (href && visible(el)) visuals.push({ type: 'svg-image', src: href.slice(0, 140), rectWidth: Math.round(r.width), rectHeight: Math.round(r.height) });
+            }
+            if (tag === 'canvas' && el.width >= 100 && el.height >= 60) {
+              try {
+                const ctx = el.getContext('2d');
+                const pixels = ctx?.getImageData(0, 0, Math.min(20, el.width), Math.min(20, el.height)).data;
+                if (pixels && pixels.some((v, i) => i % 4 !== 3 && v < 245)) visuals.push({
+                  type: 'canvas', width: el.width, height: el.height,
+                  rectWidth: Math.round(r.width), rectHeight: Math.round(r.height)
+                });
+              } catch (_) {}
+            }
+          }
+        }
+        return {
+          question: document.querySelector('#qBody')?.innerText?.slice(0, 180),
+          options: document.querySelectorAll('#optionsBox .opt').length,
+          questionVisuals: visuals,
+          questionImageElements: [...(root?.querySelectorAll('img') || [])].map(img => ({
+            src: (img.currentSrc || img.src || '').slice(0, 100), complete: img.complete,
+            naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight,
+            rect: (() => { const r = img.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; })()
+          })),
+          sourceNotice: document.querySelector('#questionImages .source-notice')?.textContent || null
+        };
+      });
       if (before.options) await page.locator('#optionsBox .opt').first().click();
       await page.waitForTimeout(350);
       const after = await page.evaluate(() => ({
@@ -96,9 +152,9 @@ const report = {
       }));
       const shot = path.join(OUT, kind + '-' + index + '.png');
       await page.screenshot({ path: shot, fullPage: true });
-      const brokenQuestionImages = before.questionImages.filter(x => !x.complete || x.width < 1 || x.height < 1).length;
+      const brokenQuestionImages = before.questionVisuals.filter(x => ['img', 'css-background', 'svg-image', 'canvas'].includes(x.type) && ((x.width !== undefined && x.width < 1) || (x.height !== undefined && x.height < 1))).length;
       const brokenExplanationImages = after.explanationImages.filter(x => x.tag === 'IMG' && (!x.complete || x.width < 1 || x.height < 1)).length;
-      const pass = before.options >= 2 && (kind !== 'question-image' || (before.questionImages.length > 0 && brokenQuestionImages === 0)) &&
+      const pass = before.options >= 2 && (kind !== 'question-image' || (before.questionVisuals.length > 0 && brokenQuestionImages === 0)) &&
         (kind !== 'explanation-image' || (after.explanationImages.length > 0 && brokenExplanationImages === 0)) &&
         after.optionFeedback;
       report.samples.push({ kind, viewport, candidate, before, after, screenshot: shot, pass });
