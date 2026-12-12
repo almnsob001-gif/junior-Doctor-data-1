@@ -11,6 +11,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
+      - name: Checkout test scripts
+        uses: actions/checkout@v4
+
       - name: Download and verify original MRCP HTML
         shell: bash
         run: |
@@ -20,11 +23,13 @@ jobs:
             -o /tmp/mrcp-original.html
           echo "0a6ad30998da95d48d43c08c559821f09a79cc37b778690af4e10fe8bb72a16b  /tmp/mrcp-original.html" | sha256sum -c -
           stat -c 'HTML_BYTES=%s' /tmp/mrcp-original.html
+
       - name: Install Chromium automation
         run: |
           npm init -y
           npm install --no-save playwright
           npx playwright install --with-deps chromium
+
       - name: Serve original HTML
         run: |
           python3 -m http.server 8765 --directory /tmp >/tmp/mrcp-http.log 2>&1 &
@@ -35,8 +40,10 @@ jobs:
           done
           cat /tmp/mrcp-http.log
           exit 1
+
       - name: Run real browser rendering checks
         run: node scripts/mrcp-render-smoke-test.cjs
+
       - name: Upload screenshots and test report
         if: always()
         uses: actions/upload-artifact@v4
