@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-preview:
@@ -322,3 +322,19 @@ jobs:
           path: preview/
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish stable public preview release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: mrcp-free-preview-20-v1
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \\
+              --title "MRCP Free Preview — 20 Questions" \\
+              --notes "Standalone 20-question preview generated from the verified original MRCP HTML. This release contains the free sample only; it does not include the complete question bank."
+          fi
+          gh release upload "$TAG" \\
+            preview/MRCP_Free_Preview_20.html \\
+            preview/preview_manifest.json \\
+            --clobber
+          echo "Stable preview release: https://github.com/${{ github.repository }}/releases/tag/$TAG"
