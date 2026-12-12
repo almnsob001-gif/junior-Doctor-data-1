@@ -79,7 +79,7 @@ const report = {
       const before = await page.evaluate(() => ({
         question: document.querySelector('#qBody')?.innerText?.slice(0, 180),
         options: document.querySelectorAll('#optionsBox .opt').length,
-        questionImages: [...document.querySelectorAll('#questionImages img')].map(img => ({ src: img.currentSrc.slice(0, 80), complete: img.complete, width: img.naturalWidth, height: img.naturalHeight })),
+        questionImages: [...document.querySelectorAll('#workspace img')].filter(img => img.naturalWidth >= 100 && img.naturalHeight >= 100 && img.getBoundingClientRect().width >= 100 && img.getBoundingClientRect().height >= 100).map(img => ({ src: (img.currentSrc || img.src || '').slice(0, 100), complete: img.complete, width: img.naturalWidth, height: img.naturalHeight, rectWidth: Math.round(img.getBoundingClientRect().width), rectHeight: Math.round(img.getBoundingClientRect().height), alt: img.alt || '' })),
         sourceNotice: document.querySelector('#questionImages .source-notice')?.textContent || null
       }));
       if (before.options) await page.locator('#optionsBox .opt').first().click();
