@@ -1,0 +1,147 @@
+name: MRCP HTML forensic inspection
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download original MRCP release asset
+        env:
+          ASSET_URL: https://github.com/almnsob001-gif/junior-Doctor-data-1/releases/download/v1.0/MRCP.Q.Banks.2026.-.2027.html
+          EXPECTED_SHA256: 0a6ad30998da95d48d43c08c559821f09a79cc37b778690af4e10fe8bb72a16b
+        run: |
+          python - <<'PY'
+          import hashlib, os, urllib.request
+          url = os.environ["ASSET_URL"]
+          expected = os.environ["EXPECTED_SHA256"]
+          path = "MRCP.Q.Banks.2026.-.2027.html"
+          h = hashlib.sha256()
+          total = 0
+          req = urllib.request.Request(url, headers={"User-Agent": "MedVault-MRCP-Inspector/1.0"})
+          with urllib.request.urlopen(req, timeout=120) as response, open(path, "wb") as out:
+              while True:
+                  chunk = response.read(1024 * 1024)
+                  if not chunk:
+                      break
+                  out.write(chunk)
+                  h.update(chunk)
+                  total += len(chunk)
+          actual = h.hexdigest()
+          print(f"Downloaded bytes: {total}")
+          print(f"SHA256: {actual}")
+          if actual.lower() != expected.lower():
+              raise SystemExit("SHA256 mismatch: downloaded file is not the expected original.")
+          print("SHA256 verification: PASS")
+          PY
+
+      - name: Inspect HTML structure and expose exact decoder implementation
+        run: |
+          python - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          import json, re, hashlib
+
+          FILE = Path("MRCP.Q.Banks.2026.-.2027.html")
+          REPORT = Path("MRCP_HTML_INSPECTION_REPORT.txt")
+          class Scanner(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=False)
+                  self.current = None
+                  self.scripts = []
+                  self.decoder_context = ""
+                  self.asset_prefixes = {}
+                  self.data_prefixes = {}
+              def handle_starttag(self, tag, attrs):
+                  if tag.lower() != "script":
+                      return
+                  a = dict(attrs)
+                  self.current = {
+                      "id": a.get("id", ""),
+                      "type": a.get("type", ""),
+                      "src": a.get("src", ""),
+                      "chars": 0,
+                      "prefix": "",
+                      "has_decoder": False
+                  }
+              def handle_data(self, data):
+                  if self.current is None:
+                      return
+                  self.current["chars"] += len(data)
+                  if len(self.current["prefix"]) < 180:
+                      self.current["prefix"] += data[:180-len(self.current["prefix"])]
+                  if "decode85" in data or "B85_ALPHABET" in data:
+                      self.current["has_decoder"] = True
+                      marker = data.find("function decode85")
+                      if marker < 0:
+                          marker = data.find("B85_ALPHABET")
+                      start = max(0, marker - 1500)
+                      end = min(len(data), marker + 12000)
+                      self.decoder_context += "\n--- SCRIPT " + self.current["id"] + " ---\n" + data[start:end]
+              def handle_endtag(self, tag):
+                  if tag.lower() == "script" and self.current is not None:
+                      self.scripts.append(self.current)
+                      self.current = None
+
+          parser = Scanner()
+          with FILE.open("r", encoding="utf-8", errors="replace") as f:
+              while True:
+                  chunk = f.read(1024 * 1024)
+                  if not chunk:
+                      break
+                  parser.feed(chunk)
+          parser.close()
+
+          scripts = parser.scripts
+          data = [x for x in scripts if x["id"].startswith("data-")]
+          assets = [x for x in scripts if x["id"].startswith("asset-")]
+          external = [x for x in scripts if x["src"]]
+          lines = []
+          add = lines.append
+          add("MRCP HTML STRUCTURAL INSPECTION")
+          add("=" * 72)
+          add(f"File: {FILE.name}")
+          add(f"File bytes: {FILE.stat().st_size}")
+          add(f"File SHA256: {hashlib.sha256(FILE.read_bytes()).hexdigest()}")
+          add(f"Total script tags: {len(scripts)}")
+          add(f"Data script tags (id starts data-): {len(data)}")
+          add(f"Asset script tags (id starts asset-): {len(assets)}")
+          add(f"External script tags (src attribute): {len(external)}")
+          add("")
+          add("DATA SCRIPT INVENTORY (id | encoded character count | prefix)")
+          for x in data:
+              add(f'{x["id"]} | {x["chars"]} | {x["prefix"][:100]}')
+          add("")
+          add("ASSET SCRIPT INVENTORY (id | encoded character count | prefix)")
+          for x in assets:
+              add(f'{x["id"]} | {x["chars"]} | {x["prefix"][:100]}')
+          add("")
+          add("SCRIPTS CONTAINING DECODER REFERENCES")
+          for x in scripts:
+              if x["has_decoder"]:
+                  add(f'{x["id"]} | chars={x["chars"]}')
+          add("")
+          add("EXACT DECODER SOURCE CONTEXT (for independent verification)")
+          add(parser.decoder_context or "No decoder marker found by streaming parser.")
+          add("")
+          add("NOTES")
+          add("- This is a structural inspection only; it does not decode or alter the original HTML.")
+          add("- The download is accepted only if its SHA256 matches the expected release digest.")
+          add("- Decoder implementation must be verified before any full payload extraction.")
+          REPORT.write_text("\n".join(lines), encoding="utf-8")
+          print("\n".join(lines[:18]))
+          print(f"Full report written to {REPORT}")
+          PY
+
+      - name: Upload inspection report
+        uses: actions/upload-artifact@v4
+        with:
+          name: mrcp-html-inspection-report
+          path: MRCP_HTML_INSPECTION_REPORT.txt
+          if-no-files-found: error
+          retention-days: 14
