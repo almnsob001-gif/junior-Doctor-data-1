@@ -1,0 +1,359 @@
+name: MRCP deep content and image audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Install image validation dependency
+        run: python -m pip install --quiet Pillow
+
+      - name: Download and verify original release asset
+        env:
+          ASSET_URL: https://github.com/almnsob001-gif/junior-Doctor-data-1/releases/download/v1.0/MRCP.Q.Banks.2026.-.2027.html
+          EXPECTED_SHA256: 0a6ad30998da95d48d43c08c559821f09a79cc37b778690af4e10fe8bb72a16b
+        run: |
+          python - <<'PY'
+          import hashlib, os, urllib.request
+          url = os.environ["ASSET_URL"]
+          expected = os.environ["EXPECTED_SHA256"]
+          path = "MRCP.Q.Banks.2026.-.2027.html"
+          h = hashlib.sha256()
+          total = 0
+          req = urllib.request.Request(url, headers={"User-Agent": "MedVault-MRCP-Deep-Audit/1.0"})
+          with urllib.request.urlopen(req, timeout=180) as response, open(path, "wb") as out:
+              while True:
+                  chunk = response.read(1024 * 1024)
+                  if not chunk:
+                      break
+                  out.write(chunk)
+                  h.update(chunk)
+                  total += len(chunk)
+          actual = h.hexdigest()
+          print(f"Downloaded bytes: {total}")
+          print(f"SHA256: {actual}")
+          if actual.lower() != expected.lower():
+              raise SystemExit("SHA256 mismatch; refusing to inspect a different file.")
+          print("Original file integrity: PASS")
+          PY
+
+      - name: Decode and audit every data chunk and image asset
+        run: |
+          cat > audit_mrcp.py <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from collections import Counter, defaultdict
+          import base64, gzip, hashlib, json, re, struct, traceback
+          from PIL import Image
+          from io import BytesIO
+
+          FILE = Path("MRCP.Q.Banks.2026.-.2027.html")
+          REPORT = Path("MRCP_DEEP_CONTENT_AUDIT.txt")
+          JSON_REPORT = Path("MRCP_DEEP_CONTENT_AUDIT.json")
+          ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;:=>?@^_`{|}~"
+          REVERSE = {c:i for i,c in enumerate(ALPHABET)}
+
+          def decode85(text):
+              text = text.strip()
+              if len(text) % 5 == 1:
+                  raise ValueError("Invalid compact data length (length mod 5 equals 1)")
+              out = bytearray((len(text) * 4) // 5)
+              offset = 0
+              for pos in range(0, len(text), 5):
+                  count = min(5, len(text) - pos)
+                  value = 0
+                  for j in range(5):
+                      ch = text[pos+j] if j < count else '~'
+                      if ch not in REVERSE:
+                          raise ValueError(f"Invalid Base85 character at offset {pos+j}: {ch!r}")
+                      value = value * 85 + REVERSE[ch]
+                  if value > 0xFFFFFFFF:
+                      raise ValueError("Compact data overflow")
+                  for j in range(count - 1):
+                      out[offset] = (value >> (24 - j*8)) & 255
+                      offset += 1
+              return bytes(out[:offset])
+
+          def payload_bytes(text, encoding):
+              if encoding == "b85":
+                  return decode85(text)
+              if encoding in ("base64", "b64", ""):
+                  return base64.b64decode("".join(text.split()), validate=False)
+              raise ValueError(f"Unknown payload encoding: {encoding!r}")
+
+          def walk(obj, path="$"):
+              if isinstance(obj, dict):
+                  for k,v in obj.items():
+                      yield from walk(v, path + "." + str(k))
+              elif isinstance(obj, list):
+                  for i,v in enumerate(obj):
+                      yield from walk(v, f"{path}[{i}]")
+              else:
+                  yield path, obj
+
+          data_results = []
+          asset_results = []
+          asset_ids = set()
+          data_ids = set()
+          parse_errors = []
+
+          class Scanner(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=False)
+                  self.current = None
+              def handle_starttag(self, tag, attrs):
+                  if tag.lower() != "script":
+                      return
+                  a = dict(attrs)
+                  sid = a.get("id", "")
+                  if not (sid.startswith("data-") or sid.startswith("asset-")):
+                      return
+                  self.current = {"id":sid, "encoding":a.get("data-encoding",""),
+                                  "mime":a.get("data-mime",""), "parts":[]}
+              def handle_data(self, data):
+                  if self.current is not None:
+                      self.current["parts"].append(data)
+              def handle_endtag(self, tag):
+                  if tag.lower() != "script" or self.current is None:
+                      return
+                  item = self.current
+                  self.current = None
+                  sid = item["id"]
+                  text = "".join(item["parts"]).strip()
+                  if sid.startswith("data-"):
+                      if sid in data_ids:
+                          parse_errors.append({"id":sid,"error":"duplicate data script id"})
+                          return
+                      data_ids.add(sid)
+                      try:
+                          raw = payload_bytes(text, item["encoding"])
+                          decoded = gzip.decompress(raw)
+                          obj = json.loads(decoded.decode("utf-8"))
+                          if not isinstance(obj, dict):
+                              raise ValueError(f"Expected JSON object root, got {type(obj).__name__}")
+                          qs = obj.get("questions", [])
+                          if not isinstance(qs, list):
+                              raise ValueError("root.questions is not a list")
+                          keys = obj.get("assetKeys", [])
+                          if not isinstance(keys, list):
+                              raise ValueError("root.assetKeys is not a list")
+                          glyphs = obj.get("glyphAtlases", [])
+                          if not isinstance(glyphs, list):
+                              glyphs = []
+                          glyph_keys = [g.get("key") for g in glyphs if isinstance(g,dict) and g.get("key") is not None]
+                          question_ids = [q.get("id") for q in qs if isinstance(q,dict)]
+                          field_counts = Counter()
+                          question_field_types = Counter()
+                          question_asset_strings = set()
+                          for qi,q in enumerate(qs):
+                              if isinstance(q,dict):
+                                  field_counts.update(q.keys())
+                                  for k,v in q.items():
+                                      question_field_types[f"{k}:{type(v).__name__}"] += 1
+                              for p,v in walk(q, f"questions[{qi}]"):
+                                  if isinstance(v,str):
+                                      if v.startswith("asset-"):
+                                          question_asset_strings.add(v[6:])
+                                      elif v in keys:
+                                          question_asset_strings.add(v)
+                          data_results.append({
+                              "id":sid, "status":"OK", "encoded_chars":len(text),
+                              "decoded_bytes":len(decoded), "question_count":len(qs),
+                              "assetKeys_count":len(keys), "assetKeys":keys,
+                              "glyph_atlas_count":len(glyphs), "glyph_keys":glyph_keys,
+                              "question_ids_count":len(question_ids),
+                              "duplicate_question_ids":len(question_ids)-len(set(question_ids)),
+                              "question_field_counts":dict(field_counts),
+                              "question_field_types":dict(question_field_types),
+                              "question_asset_strings":sorted(question_asset_strings),
+                              "root_keys":sorted(obj.keys()),
+                              "sample_question": next((q for q in qs if isinstance(q,dict)), None)
+                          })
+                      except Exception as e:
+                          data_results.append({"id":sid,"status":"ERROR","encoded_chars":len(text),
+                                               "error":str(e),"trace":traceback.format_exc(limit=2)})
+                  else:
+                      if sid in asset_ids:
+                          parse_errors.append({"id":sid,"error":"duplicate asset script id"})
+                          return
+                      asset_ids.add(sid)
+                      try:
+                          raw = payload_bytes(text, item["encoding"])
+                          mime = item["mime"] or "application/octet-stream"
+                          digest = hashlib.sha256(raw).hexdigest()
+                          info = {"id":sid,"status":"OK","mime":mime,"encoded_chars":len(text),
+                                  "decoded_bytes":len(raw),"sha256":digest}
+                          try:
+                              im = Image.open(BytesIO(raw))
+                              info.update({"format":im.format,"width":im.width,"height":im.height,
+                                           "frames":getattr(im,"n_frames",1)})
+                              im.verify()
+                              info["image_validation"] = "PASS"
+                              if mime == "image/webp" and im.format != "WEBP":
+                                  info["mime_mismatch"] = True
+                              if mime == "image/jpeg" and im.format != "JPEG":
+                                  info["mime_mismatch"] = True
+                          except Exception as image_error:
+                              info["image_validation"] = "FAIL"
+                              info["image_error"] = str(image_error)
+                          asset_results.append(info)
+                      except Exception as e:
+                          asset_results.append({"id":sid,"status":"ERROR","mime":item["mime"],
+                                                "encoded_chars":len(text),"error":str(e)})
+
+          parser = Scanner()
+          with FILE.open("r", encoding="utf-8", errors="replace") as f:
+              while True:
+                  chunk = f.read(1024 * 1024)
+                  if not chunk:
+                      break
+                  parser.feed(chunk)
+          parser.close()
+
+          all_asset_keys = set(asset_ids)
+          referenced = set()
+          per_chunk_missing = {}
+          per_chunk_unused_candidates = {}
+          for d in data_results:
+              if d.get("status") != "OK":
+                  continue
+              refs = set(str(x) for x in d.get("assetKeys", []))
+              refs.update(str(x) for x in d.get("glyph_keys", []))
+              refs.update(d.get("question_asset_strings", []))
+              referenced.update(refs)
+              missing = sorted(refs - all_asset_keys)
+              if missing:
+                  per_chunk_missing[d["id"]] = missing
+              per_chunk_unused_candidates[d["id"]] = sorted(set(str(x) for x in d.get("assetKeys", [])) - all_asset_keys)
+
+          successful_data = [d for d in data_results if d.get("status") == "OK"]
+          failed_data = [d for d in data_results if d.get("status") != "OK"]
+          successful_assets = [a for a in asset_results if a.get("status") == "OK"]
+          failed_assets = [a for a in asset_results if a.get("status") != "OK" or a.get("image_validation") != "PASS"]
+          total_questions = sum(d.get("question_count",0) for d in successful_data)
+          total_asset_refs = len(referenced)
+          used_assets = referenced & all_asset_keys
+          unused_assets = all_asset_keys - referenced
+          image_formats = Counter(a.get("format","UNKNOWN") for a in successful_assets)
+          mime_counts = Counter(a.get("mime","UNKNOWN") for a in asset_results)
+          dimensions = Counter(f'{a.get("width")}x{a.get("height")}' for a in successful_assets)
+          chunk_groups = defaultdict(lambda: {"chunks":0,"questions":0,"assetKeys":0})
+          for d in successful_data:
+              m = re.match(r"data-([^-]+(?:-[^-]+)*?)(?:-\\d+)?$", d["id"])
+              group = d["id"].rsplit("-",1)[0]
+              chunk_groups[group]["chunks"] += 1
+              chunk_groups[group]["questions"] += d.get("question_count",0)
+              chunk_groups[group]["assetKeys"] += d.get("assetKeys_count",0)
+
+          summary = {
+              "file":FILE.name, "file_bytes":FILE.stat().st_size,
+              "file_sha256":hashlib.sha256(FILE.read_bytes()).hexdigest(),
+              "data_scripts":len(data_results), "data_success":len(successful_data),
+              "data_failed":len(failed_data), "total_questions":total_questions,
+              "asset_scripts":len(asset_results), "asset_success_decode":len(successful_assets),
+              "asset_failed_or_invalid_image":len(failed_assets),
+              "asset_ids_unique":len(asset_ids), "referenced_asset_keys_unique":total_asset_refs,
+              "referenced_assets_found":len(used_assets), "referenced_assets_missing":len(referenced-all_asset_keys),
+              "unreferenced_asset_ids":len(unused_assets),
+              "image_formats":dict(image_formats), "mime_types":dict(mime_counts),
+              "dimension_distribution":dict(dimensions),
+              "data_error_ids":[d["id"] for d in failed_data],
+              "asset_error_ids":[a["id"] for a in failed_assets],
+              "missing_asset_keys_by_chunk":per_chunk_missing,
+              "unused_asset_ids_sample":sorted(unused_assets)[:200],
+              "chunk_groups":dict(chunk_groups),
+              "duplicate_or_parse_errors":parse_errors,
+              "data_details":[{k:v for k,v in d.items() if k not in ("sample_question","assetKeys","question_asset_strings")} for d in data_results],
+              "asset_details":asset_results
+          }
+          JSON_REPORT.write_text(json.dumps(summary,ensure_ascii=False,indent=2),encoding="utf-8")
+
+          lines = []
+          add=lines.append
+          add("MRCP DEEP CONTENT AND IMAGE AUDIT")
+          add("="*76)
+          add(f"File: {FILE.name}")
+          add(f"Bytes: {FILE.stat().st_size}")
+          add(f"SHA256: {summary['file_sha256']}")
+          add("")
+          add("DATA CHUNKS")
+          add(f"Script count: {len(data_results)}")
+          add(f"Decoded + GZIP + JSON success: {len(successful_data)}")
+          add(f"Failures: {len(failed_data)}")
+          add(f"Total question objects: {total_questions}")
+          add(f"Duplicate question IDs within chunks: {sum(d.get('duplicate_question_ids',0) for d in successful_data)}")
+          add("")
+          add("ASSET / IMAGE VALIDATION")
+          add(f"Asset script count: {len(asset_results)}")
+          add(f"Base85/base64 decode success: {len(successful_assets)}")
+          add(f"Image decode/verify failures: {len(failed_assets)}")
+          add(f"Unique referenced asset keys: {total_asset_refs}")
+          add(f"Referenced assets found: {len(used_assets)}")
+          add(f"Referenced assets missing: {len(referenced-all_asset_keys)}")
+          add(f"Unreferenced asset IDs: {len(unused_assets)}")
+          add(f"Decoded image formats: {dict(image_formats)}")
+          add(f"Declared MIME types: {dict(mime_counts)}")
+          add(f"Image dimensions: {dict(dimensions)}")
+          add("")
+          add("QUESTION COUNTS BY DATA CHUNK")
+          for d in successful_data:
+              add(f"{d['id']} | questions={d['question_count']} | assetKeys={d['assetKeys_count']} | glyphAtlases={d['glyph_atlas_count']}")
+          add("")
+          add("QUESTION FIELD FREQUENCY (summed across chunks)")
+          field_sum=Counter()
+          type_sum=Counter()
+          for d in successful_data:
+              field_sum.update(d.get("question_field_counts",{}))
+              type_sum.update(d.get("question_field_types",{}))
+          for k,v in field_sum.most_common():
+              add(f"{k}: {v}")
+          add("")
+          add("DATA ERRORS")
+          for d in failed_data:
+              add(f"{d['id']}: {d.get('error')}")
+          add("")
+          add("ASSET ERRORS / INVALID IMAGES")
+          for a in failed_assets:
+              add(f"{a['id']}: status={a.get('status')} mime={a.get('mime')} error={a.get('error') or a.get('image_error')}")
+          add("")
+          add("MISSING ASSET REFERENCES")
+          for chunk,missing in per_chunk_missing.items():
+              add(f"{chunk}: {', '.join(missing)}")
+          add("")
+          add("UNREFERENCED ASSET IDS (first 200)")
+          add("\n".join(sorted(unused_assets)[:200]) or "None")
+          add("")
+          add("PARSE / DUPLICATE SCRIPT ISSUES")
+          add(json.dumps(parse_errors,ensure_ascii=False,indent=2) if parse_errors else "None")
+          add("")
+          add("INTERPRETATION NOTES")
+          add("- Decoder is implemented to match the exact JavaScript decode85 function captured from the original HTML.")
+          add("- Data chunks are counted only after Base85/base64 decode, GZIP decompression, and JSON parsing all succeed.")
+          add("- Image validity is checked by Pillow after decoding each asset; dimensions and format are recorded.")
+          add("- Asset reference audit uses root assetKeys, glyphAtlases[].key, and question string values matching known asset IDs.")
+          add("- The original HTML is never modified.")
+          REPORT.write_text("\n".join(lines),encoding="utf-8")
+          print("\n".join(lines[:45]))
+          print(f"Full reports written: {REPORT} and {JSON_REPORT}")
+          if failed_data or failed_assets or (referenced-all_asset_keys):
+              print("AUDIT COMPLETED WITH FINDINGS; inspect the full reports.")
+          else:
+              print("AUDIT COMPLETED: no decode, image verification, or missing-reference failures detected.")
+          PY
+          python audit_mrcp.py
+
+      - name: Upload deep audit reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: mrcp-deep-content-audit
+          path: |
+            MRCP_DEEP_CONTENT_AUDIT.txt
+            MRCP_DEEP_CONTENT_AUDIT.json
+          if-no-files-found: error
+          retention-days: 14
