@@ -1,0 +1,156 @@
+name: MRCP asset-key to HTML-image mapping audit
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mapping-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Download and verify original HTML
+        env:
+          ASSET_URL: https://github.com/almnsob001-gif/junior-Doctor-data-1/releases/download/v1.0/MRCP.Q.Banks.2026.-.2027.html
+          EXPECTED_SHA256: 0a6ad30998da95d48d43c08c559821f09a79cc37b778690af4e10fe8bb72a16b
+        run: |
+          python - <<'PY'
+          import hashlib, os, urllib.request
+          h=hashlib.sha256(); total=0
+          req=urllib.request.Request(os.environ["ASSET_URL"],headers={"User-Agent":"MedVault-MRCP-Asset-Audit/1.0"})
+          with urllib.request.urlopen(req,timeout=240) as r, open("source.html","wb") as f:
+              while True:
+                  b=r.read(1024*1024)
+                  if not b: break
+                  f.write(b); h.update(b); total+=len(b)
+          print("bytes",total,"sha256",h.hexdigest())
+          if h.hexdigest().lower()!=os.environ["EXPECTED_SHA256"].lower():
+              raise SystemExit("SHA256 mismatch")
+          PY
+      - name: Trace runtime resolver and inspect decoded question references
+        run: |
+          python - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from collections import Counter
+          import base64,gzip,hashlib,json,re
+          SRC=Path("source.html")
+          ALPHABET="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;:=>?@^_"+chr(96)+"{|}~"
+          REV={c:i for i,c in enumerate(ALPHABET)}
+          def dec85(s):
+              s=s.strip()
+              if len(s)%5==1: raise ValueError("bad base85 length")
+              out=bytearray()
+              for p in range(0,len(s),5):
+                  n=min(5,len(s)-p); v=0
+                  for j in range(5):
+                      ch=s[p+j] if j<n else "~"
+                      if ch not in REV: raise ValueError("bad base85 character")
+                      v=v*85+REV[ch]
+                  if v>0xffffffff: raise ValueError("base85 overflow")
+                  for j in range(n-1): out.append((v>>(24-8*j))&255)
+              return bytes(out)
+          class P(HTMLParser):
+              def __init__(self): super().__init__(convert_charrefs=False); self.cur=None; self.items=[]
+              def handle_starttag(self,t,a):
+                  if t.lower()=="script":
+                      d=dict(a); self.cur={"id":d.get("id",""),"enc":d.get("data-encoding",""),"parts":[]}
+              def handle_data(self,x):
+                  if self.cur is not None:self.cur["parts"].append(x)
+              def handle_endtag(self,t):
+                  if t.lower()=="script" and self.cur is not None:
+                      x=self.cur; self.cur=None; x["body"]="".join(x.pop("parts")); self.items.append(x)
+          p=P()
+          with SRC.open(encoding="utf-8",errors="replace") as f:
+              while True:
+                  b=f.read(1024*1024)
+                  if not b:break
+                  p.feed(b)
+          p.close()
+          scripts=p.items
+          runtime=[x for x in scripts if not x["id"].startswith(("data-","asset-"))]
+          data=[x for x in scripts if x["id"].startswith("data-")]
+          assets=[x for x in scripts if x["id"].startswith("asset-")]
+          code="\n\n".join(x["body"] for x in runtime)
+          Path("MRCP_INLINE_RUNTIME_CODE.js").write_text(code,encoding="utf-8")
+          terms=["assetURI","assetKeys","glyphAtlases","glyphSVG","getElementById","querySelector","data.assets","currentData.assets","imgs","mergedExplanationHtml","new Proxy","Proxy(","new Map","Map("]
+          contexts=[]
+          for term in terms:
+              for m in list(re.finditer(re.escape(term),code,re.I))[:100]:
+                  contexts.append({"term":term,"offset":m.start(),"context":code[max(0,m.start()-1200):min(len(code),m.start()+2400)]})
+          data_ok=[]; data_errors=[]; key_frequency=Counter(); samples=[]
+          for s in data:
+              try:
+                  enc=s["enc"].lower(); txt=s["body"].strip()
+                  if enc in ("","b85","base85"): packed=dec85(txt)
+                  elif enc in ("base64","b64"): packed=base64.b64decode("".join(txt.split()))
+                  else: raise ValueError("unknown encoding "+enc)
+                  obj=json.loads(gzip.decompress(packed).decode("utf-8"))
+                  keys=set(map(str,obj.get("assetKeys",[]))) if isinstance(obj,dict) else set()
+                  key_frequency.update(keys)
+                  qs=obj.get("questions",[]) if isinstance(obj,dict) else []
+                  for q in qs if isinstance(qs,list) else []:
+                      if not isinstance(q,dict):continue
+                      found=[]
+                      def walk(v,path="$"):
+                          if isinstance(v,dict):
+                              for k,z in v.items():walk(z,path+"."+str(k))
+                          elif isinstance(v,list):
+                              for i,z in enumerate(v):walk(z,f"{path}[{i}]")
+                          elif isinstance(v,str) and (v in keys or v.startswith("asset-")):
+                              found.append({"path":path,"value":v})
+                      walk(q)
+                      fields={k:q.get(k) for k in ("imgs","m","e","mergedExplanationHtml") if k in q}
+                      if found or fields.get("imgs") or fields.get("m"):
+                          samples.append({"chunk":s["id"],"question_id":q.get("id"),"question":str(q.get("q",""))[:500],"references":found[:100],"image_fields":fields})
+                  data_ok.append({"id":s["id"],"questions":len(qs) if isinstance(qs,list) else 0,"assetKeys":len(keys)})
+              except Exception as e:data_errors.append({"id":s["id"],"error":str(e)})
+          dom_ids=sorted(x["id"] for x in assets); dom_set=set(dom_ids)
+          all_keys=sorted(key_frequency)
+          direct=[{"key":k,"dom_id":"asset-"+k} for k in all_keys if "asset-"+k in dom_set]
+          patterns=[]
+          for pat in [r"function\s+assetURI",r"assetURI\s*=",r"getElementById\s*\(",r"querySelector\s*\(",r"assetKeys",r"glyphAtlases",r"new\s+Proxy",r"Proxy\s*\("]:
+              for m in re.finditer(pat,code,re.I):
+                  patterns.append({"pattern":pat,"offset":m.start(),"context":code[max(0,m.start()-1400):min(len(code),m.start()+3000)]})
+          report={
+            "source_sha256":hashlib.sha256(SRC.read_bytes()).hexdigest(),"source_bytes":SRC.stat().st_size,
+            "script_count":len(scripts),"runtime_scripts":len(runtime),"data_chunks":len(data),
+            "data_decode_success":len(data_ok),"data_errors":data_errors,
+            "question_count":sum(x["questions"] for x in data_ok),
+            "unique_data_asset_keys":len(all_keys),"asset_script_ids":len(dom_ids),
+            "direct_asset_prefix_matches":direct,"asset_keys_literal_in_runtime":[k for k in all_keys if k in code][:500],
+            "dom_ids_literal_in_runtime":[x for x in dom_ids if x in code][:500],
+            "resolver_contexts":contexts,"resolution_pattern_contexts":patterns,
+            "data_chunk_inventory":data_ok,"question_image_samples":samples[:500],
+            "asset_key_frequency":dict(key_frequency),"dom_asset_id_sample":dom_ids[:300]
+          }
+          Path("MRCP_ASSET_MAPPING_AUDIT.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+          lines=["MRCP ASSET-KEY TO HTML-IMAGE MAPPING AUDIT","="*78,
+            "SHA256: "+report["source_sha256"],"Bytes: "+str(report["source_bytes"]),
+            f"Runtime scripts: {len(runtime)}","Data chunks: "+str(len(data))+"; decoded: "+str(len(data_ok))+"; errors: "+str(len(data_errors)),
+            "Decoded questions: "+str(report["question_count"]),"Unique data asset keys: "+str(len(all_keys)),
+            "HTML asset script IDs: "+str(len(dom_ids)),"Direct asset-<key> matches: "+str(len(direct)),
+            "","Full inline runtime JavaScript: MRCP_INLINE_RUNTIME_CODE.js",
+            "The JSON report contains exact source windows around resolver-related symbols and question image references.",
+            "","RESOLVER SOURCE WINDOWS"]
+          for x in patterns: lines += ["",f"--- {x['pattern']} at {x['offset']} ---",x["context"]]
+          lines += ["","QUESTION SAMPLES"]
+          for x in samples[:100]:
+              lines += ["",f"Chunk={x['chunk']} Question={x['question_id']}",x["question"],"Refs="+json.dumps(x["references"],ensure_ascii=False),"Fields="+json.dumps(x["image_fields"],ensure_ascii=False)[:2500]]
+          lines += ["","DATA KEYS WITHOUT DIRECT DOM PREFIX MATCH"]
+          lines += [k for k in all_keys if "asset-"+k not in dom_set][:1500]
+          lines += ["","INTERPRETATION","A zero direct-prefix match does not mean images are missing.",
+            "Resolve the relationship from the original JavaScript lookup logic; data asset keys and DOM script IDs are distinct namespaces.",
+            "The source HTML and embedded payloads are not modified."]
+          Path("MRCP_ASSET_MAPPING_AUDIT.txt").write_text("\n".join(lines),encoding="utf-8")
+          print("\n".join(lines[:20]))
+          PY
+      - name: Upload asset mapping audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: mrcp-asset-mapping-audit
+          path: |
+            MRCP_ASSET_MAPPING_AUDIT.txt
+            MRCP_ASSET_MAPPING_AUDIT.json
+            MRCP_INLINE_RUNTIME_CODE.js
+          if-no-files-found: error
+          retention-days: 14
