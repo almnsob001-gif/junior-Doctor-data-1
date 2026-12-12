@@ -1,0 +1,324 @@
+name: Build MRCP 20-question free preview
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Install extraction and browser-test dependencies
+        run: |
+          python -m pip install --quiet playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Download and verify the immutable original HTML
+        env:
+          ASSET_URL: https://github.com/almnsob001-gif/junior-Doctor-data-1/releases/download/v1.0/MRCP.Q.Banks.2026.-.2027.html
+          EXPECTED_SHA256: 0a6ad30998da95d48d43c08c559821f09a79cc37b778690af4e10fe8bb72a16b
+        run: |
+          python - <<'PY'
+          import hashlib, os, urllib.request
+          h=hashlib.sha256(); n=0
+          req=urllib.request.Request(os.environ["ASSET_URL"],headers={"User-Agent":"MedVault-MRCP-Free-Preview/1.0"})
+          with urllib.request.urlopen(req,timeout=300) as r, open("source.html","wb") as f:
+              while True:
+                  b=r.read(1024*1024)
+                  if not b: break
+                  f.write(b); h.update(b); n+=len(b)
+          actual=h.hexdigest()
+          print("Downloaded bytes:",n)
+          print("SHA256:",actual)
+          if actual.lower()!=os.environ["EXPECTED_SHA256"].lower():
+              raise SystemExit("STOP: original source checksum mismatch.")
+          print("SOURCE INTEGRITY: PASS")
+          PY
+
+      - name: Extract, curate and build the standalone preview
+        run: |
+          cat > build_preview.py <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from collections import defaultdict
+          from io import BytesIO
+          import base64, gzip, hashlib, html, json, re, mimetypes
+
+          SRC=Path("source.html")
+          OUT=Path("preview")
+          OUT.mkdir(exist_ok=True)
+          ALPHABET="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;:=>?@^_`{|}~"
+          REV={c:i for i,c in enumerate(ALPHABET)}
+
+          def decode85(s):
+              s=s.strip()
+              if len(s)%5==1: raise ValueError("invalid base85 length")
+              out=bytearray()
+              for p in range(0,len(s),5):
+                  n=min(5,len(s)-p); v=0
+                  for j in range(5):
+                      ch=s[p+j] if j<n else "~"
+                      if ch not in REV: raise ValueError("invalid base85 character")
+                      v=v*85+REV[ch]
+                  if v>0xffffffff: raise ValueError("base85 overflow")
+                  for j in range(n-1): out.append((v>>(24-8*j))&255)
+              return bytes(out)
+
+          class Scripts(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=False); self.cur=None; self.items=[]
+              def handle_starttag(self,tag,attrs):
+                  if tag.lower()=="script":
+                      a=dict(attrs); sid=a.get("id","")
+                      if sid.startswith(("data-","asset-")):
+                          self.cur={"id":sid,"enc":a.get("data-encoding",""),"mime":a.get("data-mime","application/octet-stream"),"parts":[]}
+              def handle_data(self,data):
+                  if self.cur is not None:self.cur["parts"].append(data)
+              def handle_endtag(self,tag):
+                  if tag.lower()=="script" and self.cur is not None:
+                      x=self.cur; self.cur=None; x["body"]="".join(x.pop("parts")).strip(); self.items.append(x)
+
+          parser=Scripts()
+          with SRC.open("r",encoding="utf-8",errors="replace") as f:
+              while True:
+                  chunk=f.read(1024*1024)
+                  if not chunk:break
+                  parser.feed(chunk)
+          parser.close()
+
+          chunks=[]; asset_bytes={}
+          for s in parser.items:
+              if s["enc"] not in ("b85","base85",""): raise RuntimeError("Unsupported encoding in "+s["id"])
+              raw=decode85(s["body"])
+              if s["id"].startswith("data-"):
+                  obj=json.loads(gzip.decompress(raw).decode("utf-8"))
+                  if not isinstance(obj,dict) or not isinstance(obj.get("questions"),list):
+                      raise RuntimeError("Invalid question chunk: "+s["id"])
+                  chunks.append((s["id"],obj))
+              else:
+                  asset_bytes[s["id"]]=(raw,s["mime"])
+
+          if len(chunks)!=273: raise RuntimeError(f"Expected 273 decoded data chunks; found {len(chunks)}")
+          if len(asset_bytes)!=4104: raise RuntimeError(f"Expected 4104 decoded assets; found {len(asset_bytes)}")
+
+          # Validate each image before embedding it; retain its original bytes and MIME type.
+          assets={}
+          for sid,(raw,mime) in asset_bytes.items():
+              if not mime.startswith("image/"): continue
+              from PIL import Image
+              try:
+                  im=Image.open(BytesIO(raw)); im.verify()
+              except Exception as e:
+                  raise RuntimeError(f"Invalid image asset {sid}: {e}")
+              key=sid[len("asset-"):] if sid.startswith("asset-") else sid
+              assets[key]="data:"+mime+";base64,"+base64.b64encode(raw).decode("ascii")
+
+          class FragmentSanitizer(HTMLParser):
+              ALLOWED={"p","br","b","strong","i","em","u","sub","sup","ul","ol","li","table","thead","tbody","tr","th","td","blockquote","hr","div","span"}
+              VOID={"br","hr"}
+              def __init__(self,asset_map):
+                  super().__init__(convert_charrefs=True); self.out=[]; self.asset_map=asset_map; self.stack=[]
+              def handle_starttag(self,tag,attrs):
+                  tag=tag.lower(); a=dict(attrs)
+                  if tag=="img":
+                      key=a.get("data-asset") or a.get("src","")
+                      key=key.removeprefix("asset-")
+                      src=self.asset_map.get(key)
+                      if src:
+                          self.out.append('<img src="'+src+'" alt="'+html.escape(a.get("alt",""),quote=True)+'" loading="lazy">')
+                      return
+                  if tag=="a":
+                      href=a.get("href","")
+                      if href.startswith("https://"):
+                          self.out.append('<a href="'+html.escape(href,quote=True)+'" target="_blank" rel="noopener noreferrer">')
+                          self.stack.append("a")
+                      return
+                  if tag not in self.ALLOWED:return
+                  self.out.append("<"+tag+">")
+                  if tag not in self.VOID:self.stack.append(tag)
+              def handle_endtag(self,tag):
+                  tag=tag.lower()
+                  if tag=="a":
+                      if "a" in self.stack:
+                          self.out.append("</a>"); self.stack.remove("a")
+                      return
+                  if tag in self.ALLOWED and tag not in self.VOID and tag in self.stack:
+                      self.out.append("</"+tag+">"); self.stack.remove(tag)
+              def handle_data(self,data):self.out.append(html.escape(data))
+              def result(self):
+                  while self.stack:self.out.append("</"+self.stack.pop()+">")
+                  return "".join(self.out)
+
+          def clean_fragment(value,asset_map):
+              if not value:return ""
+              p=FragmentSanitizer(asset_map); p.feed(str(value)); p.close(); return p.result()
+
+          candidates=[]; seen_ids=set()
+          for chunk_id,obj in chunks:
+              for q in obj["questions"]:
+                  if not isinstance(q,dict):continue
+                  qid=str(q.get("id","")).strip()
+                  opts=q.get("o"); exps=q.get("e")
+                  if not qid or qid in seen_ids:continue
+                  if not isinstance(opts,list) or len(opts)<2 or not isinstance(exps,list) or len(exps)!=len(opts):continue
+                  c=q.get("c")
+                  if not isinstance(c,int) or c<0 or c>=len(opts) or q.get("source_answer_missing"):continue
+                  if not str(q.get("q","")).strip() and not q.get("qh"):continue
+                  refs=set(str(x).removeprefix("asset-") for x in (q.get("imgs") or []))
+                  rich_fields=[q.get("qh",""),q.get("mergedExplanationHtml","")]
+                  rich_fields += list(q.get("oh") or []) + list(q.get("eh") or [])
+                  for fragment in rich_fields:
+                      refs.update(re.findall(r'data-asset=["\']([^"\']+)["\']',str(fragment)))
+                  refs={r.removeprefix("asset-") for r in refs if r}
+                  if any(r not in assets for r in refs):continue
+                  seen_ids.add(qid)
+                  candidates.append({"q":q,"module":str(q.get("m") or "General Medicine"),"has_images":bool(q.get("imgs")) or bool(refs),"refs":sorted(refs),"chunk":chunk_id})
+
+          if len(candidates)<20:raise RuntimeError(f"Only {len(candidates)} eligible unique questions found; need 20.")
+
+          # Curate deterministically: include up to four genuine image-bearing questions,
+          # spread across modules, then fill remaining places with distinct modules first.
+          selected=[]; used=set(); module_counts=defaultdict(int)
+          def choose(pool,prefer_image=False):
+              available=[x for x in pool if x["q"]["id"] not in used]
+              available.sort(key=lambda x:(module_counts[x["module"]]>0, -len(x["refs"]), x["module"], str(x["q"]["id"])))
+              if not available:return False
+              item=available[0]; selected.append(item); used.add(item["q"]["id"]); module_counts[item["module"]]+=1
+              return True
+          image_pool=[x for x in candidates if x["has_images"]]
+          for _ in range(min(4,len(image_pool))):
+              if not choose(image_pool,True):break
+          while len(selected)<20:
+              if not choose(candidates):break
+          if len(selected)!=20:raise RuntimeError("Could not curate exactly 20 unique questions.")
+
+          payload=[]
+          for item in selected:
+              q=item["q"]; asset_map={k:assets[k] for k in item["refs"]}
+              row={
+                "id":str(q["id"]),"module":item["module"],
+                "stem":clean_fragment(q.get("qh") or q.get("q",""),asset_map) if q.get("qh") else "<p>"+html.escape(str(q.get("q",""))).replace("\n","<br>")+"</p>",
+                "options":[],
+                "correct":q["c"],
+                "explanations":[],
+                "general":clean_fragment(q.get("mergedExplanationHtml",""),asset_map),
+                "source_explanation":html.escape(str((q.get("sourceExplanation") or {}).get("text",""))).replace("\n","<br>"),
+                "images":[assets[str(x).removeprefix("asset-")] for x in (q.get("imgs") or [])],
+                "image_keys":[str(x) for x in (q.get("imgs") or [])],
+              }
+              for i,opt in enumerate(q["o"]):
+                  oh=(q.get("oh") or [])
+                  eh=(q.get("eh") or [])
+                  row["options"].append(clean_fragment(oh[i],asset_map) if i<len(oh) and oh[i] else "<p>"+html.escape(str(opt)).replace("\n","<br>")+"</p>")
+                  row["explanations"].append(clean_fragment(eh[i],asset_map) if i<len(eh) and eh[i] else "<p>"+html.escape(str(q["e"][i])).replace("\n","<br>")+"</p>")
+              payload.append(row)
+
+          data=json.dumps(payload,ensure_ascii=False,separators=(",",":")).replace("</","<\\/")
+          page=r'''<!doctype html>
+          <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>MRCP Question Bank — Free Preview</title>
+          <style>
+          :root{color-scheme:light;--ink:#182230;--muted:#64748b;--line:#dbe2ea;--blue:#1769aa;--green:#16804a;--red:#b42318}
+          *{box-sizing:border-box}body{margin:0;background:#f3f6fa;color:var(--ink);font:16px/1.6 system-ui,-apple-system,Segoe UI,Arial,sans-serif}
+          header{background:#12324d;color:#fff;padding:18px max(16px,calc((100% - 900px)/2))}header h1{font-size:20px;margin:0}header p{margin:4px 0 0;color:#d4e3f1;font-size:13px}
+          main{max-width:900px;margin:22px auto;padding:0 14px}.toolbar,.card{background:#fff;border:1px solid var(--line);border-radius:14px}
+          .toolbar{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 16px;margin-bottom:14px;color:var(--muted);font-size:14px}
+          .card{padding:clamp(16px,4vw,30px);box-shadow:0 4px 18px #1d355710}.module{font-size:12px;color:var(--blue);font-weight:700;text-transform:uppercase;letter-spacing:.05em}
+          .stem{font-size:17px;margin:12px 0 18px}.stem img,.rich img,.clinical-image{max-width:100%;height:auto;display:block;margin:14px auto;border-radius:9px}
+          .options{display:grid;gap:10px}.option{display:flex;gap:12px;align-items:flex-start;text-align:left;width:100%;border:1px solid var(--line);background:#fff;border-radius:10px;padding:13px;color:var(--ink);font:inherit;cursor:pointer}
+          .letter{flex:0 0 28px;height:28px;border-radius:50%;display:grid;place-items:center;background:#edf3f8;font-weight:700}.option.correct{border-color:var(--green);background:#effaf3}.option.wrong{border-color:var(--red);background:#fff3f2}
+          .option:disabled{cursor:default}.explanation{border-top:1px solid var(--line);margin-top:10px;padding:10px 0 0;font-size:14px}.explanation strong{display:block;margin-bottom:4px}
+          .general{margin-top:18px;padding:16px;background:#f7f9fc;border-radius:10px}.general h3{margin:0 0 8px;font-size:16px}
+          .nav{display:flex;justify-content:space-between;gap:12px;margin-top:18px}.nav button{border:0;border-radius:9px;padding:11px 18px;background:var(--blue);color:#fff;font-weight:650;font-size:14px}.nav button:disabled{opacity:.4}
+          table{border-collapse:collapse;max-width:100%;display:block;overflow-x:auto}td,th{border:1px solid var(--line);padding:6px 9px}footer{text-align:center;color:var(--muted);font-size:12px;padding:24px}
+          @media(max-width:600px){header{padding:15px}main{margin:12px auto}.stem{font-size:16px}.toolbar{padding:10px 12px}}
+          </style></head><body>
+          <header><h1>MRCP Question Bank — Free Preview</h1><p>20 selected questions · Original question content and available clinical images</p></header>
+          <main><div class="toolbar"><span id="counter">Question 1 of 20</span><span id="score">Answered: 0 · Correct: 0</span></div>
+          <section class="card"><div class="module" id="module"></div><div class="stem" id="stem"></div><div id="images"></div><div class="options" id="options"></div><div id="general"></div>
+          <div class="nav"><button id="prev" type="button">Previous</button><button id="next" type="button">Next</button></div></section></main>
+          <footer>Free sample preview · The full question bank is available to subscribers in the MedVault app.</footer>
+          <script id="questions" type="application/json">__DATA__</script>
+          <script>
+          const qs=JSON.parse(document.getElementById('questions').textContent);let index=0,answers={};
+          const $=id=>document.getElementById(id);
+          function render(){
+            const q=qs[index],chosen=answers[index];$('counter').textContent='Question '+(index+1)+' of '+qs.length;
+            $('module').textContent=q.module;$('stem').innerHTML=q.stem;$('images').replaceChildren();
+            q.images.forEach(src=>{const im=document.createElement('img');im.className='clinical-image';im.src=src;im.alt='Clinical image';$('images').append(im)});
+            $('options').replaceChildren();let correct=0,answered=0;
+            Object.entries(answers).forEach(([k,v])=>{answered++;if(v===qs[Number(k)].correct)correct++});
+            $('score').textContent='Answered: '+answered+' · Correct: '+correct;
+            q.options.forEach((html,i)=>{const b=document.createElement('button');b.type='button';b.className='option';b.disabled=chosen!==undefined;
+              if(chosen!==undefined&&i===q.correct)b.classList.add('correct');if(chosen===i&&i!==q.correct)b.classList.add('wrong');
+              const letter=document.createElement('span');letter.className='letter';letter.textContent=String.fromCharCode(65+i);
+              const body=document.createElement('span');body.className='rich';body.innerHTML=html;b.append(letter,body);
+              if(chosen!==undefined){const exp=document.createElement('div');exp.className='explanation';exp.innerHTML='<strong>Explanation</strong>'+q.explanations[i];body.append(exp)}
+              b.addEventListener('click',()=>{if(answers[index]===undefined){answers[index]=i;render()}});$('options').append(b);
+            });
+            $('general').replaceChildren();if(chosen!==undefined&&(q.general||q.source_explanation)){
+              const box=document.createElement('div');box.className='general rich';box.innerHTML='<h3>Additional explanation</h3>'+(q.source_explanation?'<p>'+q.source_explanation+'</p>':'')+q.general;$('general').append(box);
+            }
+            $('prev').disabled=index===0;$('next').disabled=index===qs.length-1;
+          }
+          $('prev').onclick=()=>{if(index>0){index--;render();window.scrollTo(0,0)}};
+          $('next').onclick=()=>{if(index<qs.length-1){index++;render();window.scrollTo(0,0)}};
+          render();
+          </script></body></html>'''
+          page=page.replace("__DATA__",data)
+          (OUT/"MRCP_Free_Preview_20.html").write_text(page,encoding="utf-8")
+          report={
+            "source_sha256":hashlib.sha256(SRC.read_bytes()).hexdigest(),
+            "decoded_data_chunks":len(chunks),"decoded_asset_scripts":len(asset_bytes),
+            "total_unique_question_ids_considered":len(seen_ids),
+            "preview_question_count":len(payload),
+            "preview_image_question_count":sum(bool(x["images"]) for x in payload),
+            "questions":[{"id":x["id"],"module":x["module"],"image_count":len(x["images"])} for x in payload],
+            "original_source_modified":False
+          }
+          (OUT/"preview_manifest.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+          if len(payload)!=20:raise RuntimeError("Preview must contain exactly 20 questions.")
+          if len({x["id"] for x in payload})!=20:raise RuntimeError("Duplicate IDs in preview.")
+          print(json.dumps(report,ensure_ascii=False,indent=2))
+          PY
+          python -m pip install --quiet Pillow
+          python build_preview.py
+
+      - name: Browser smoke test on the generated preview
+        run: |
+          cat > smoke_test.py <<'PY'
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+          p=Path("preview/MRCP_Free_Preview_20.html").resolve()
+          with sync_playwright() as w:
+              browser=w.chromium.launch()
+              page=browser.new_page(viewport={"width":390,"height":844})
+              errors=[]
+              page.on("pageerror",lambda e:errors.append(str(e)))
+              page.goto(p.as_uri())
+              page.wait_for_selector(".option")
+              assert page.locator("#counter").inner_text()=="Question 1 of 20"
+              assert page.locator(".option").count()>=2
+              page.locator(".option").first.click()
+              assert page.locator(".explanation").count()>=2
+              page.locator("#next").click()
+              assert page.locator("#counter").inner_text()=="Question 2 of 20"
+              overflow=page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+              assert not overflow, "Mobile horizontal overflow detected"
+              assert not errors, "Browser errors: "+repr(errors)
+              print("BROWSER SMOKE TEST: PASS")
+              print("Question render, answer selection, explanations, navigation and mobile layout: PASS")
+              browser.close()
+          PY
+          python smoke_test.py
+
+      - name: Upload preview for review (not a public release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: mrcp-free-preview-20
+          path: preview/
+          if-no-files-found: error
+          retention-days: 30
