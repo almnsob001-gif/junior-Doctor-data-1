@@ -1,0 +1,312 @@
+name: MRCP comprehensive source, question and image audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  comprehensive-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Install image validation dependency
+        run: python -m pip install --quiet Pillow
+
+      - name: Download and verify the original release
+        env:
+          ASSET_URL: https://github.com/almnsob001-gif/junior-Doctor-data-1/releases/download/v1.0/MRCP.Q.Banks.2026.-.2027.html
+          EXPECTED_SHA256: 0a6ad30998da95d48d43c08c559821f09a79cc37b778690af4e10fe8bb72a16b
+        run: |
+          python - <<'PY'
+          import hashlib, os, urllib.request
+          h=hashlib.sha256(); n=0
+          req=urllib.request.Request(os.environ["ASSET_URL"],headers={"User-Agent":"MedVault-MRCP-Comprehensive-Audit/1.0"})
+          with urllib.request.urlopen(req,timeout=300) as r, open("source.html","wb") as f:
+              while True:
+                  b=r.read(1024*1024)
+                  if not b: break
+                  f.write(b); h.update(b); n+=len(b)
+          actual=h.hexdigest()
+          print(f"Downloaded bytes: {n}")
+          print(f"SHA256: {actual}")
+          if actual.lower()!=os.environ["EXPECTED_SHA256"].lower():
+              raise SystemExit("STOP: original HTML SHA-256 does not match the verified release.")
+          print("SOURCE INTEGRITY: PASS")
+          PY
+
+      - name: Run the complete question and image-resolution audit
+        run: |
+          cat > comprehensive_audit.py <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from collections import Counter, defaultdict
+          from io import BytesIO
+          import base64, gzip, hashlib, json, re, csv, traceback
+          from PIL import Image, ImageOps, ImageDraw
+
+          SRC=Path("source.html")
+          OUT=Path("audit")
+          OUT.mkdir(exist_ok=True)
+          ALPHABET="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;:=>?@^_`{|}~"
+          REV={c:i for i,c in enumerate(ALPHABET)}
+
+          def decode85(s):
+              s=s.strip()
+              if len(s)%5==1: raise ValueError("invalid base85 length")
+              out=bytearray()
+              for p in range(0,len(s),5):
+                  n=min(5,len(s)-p); v=0
+                  for j in range(5):
+                      ch=s[p+j] if j<n else "~"
+                      if ch not in REV: raise ValueError(f"invalid base85 char {ch!r} at {p+j}")
+                      v=v*85+REV[ch]
+                  if v>0xffffffff: raise ValueError("base85 overflow")
+                  for j in range(n-1): out.append((v>>(24-8*j))&255)
+              return bytes(out)
+
+          def unpack(text, enc):
+              enc=(enc or "").lower()
+              if enc in ("b85","base85",""): raw=decode85(text)
+              elif enc in ("b64","base64"): raw=base64.b64decode("".join(text.split()))
+              else: raise ValueError("unknown encoding: "+enc)
+              return raw
+
+          class ScriptParser(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=False); self.cur=None; self.scripts=[]
+              def handle_starttag(self,tag,attrs):
+                  if tag.lower()=="script":
+                      a=dict(attrs); sid=a.get("id","")
+                      if sid.startswith(("data-","asset-")) or not sid:
+                          self.cur={"id":sid,"enc":a.get("data-encoding",""),"mime":a.get("data-mime",""),"parts":[]}
+              def handle_data(self,data):
+                  if self.cur is not None:self.cur["parts"].append(data)
+              def handle_endtag(self,tag):
+                  if tag.lower()=="script" and self.cur is not None:
+                      x=self.cur; self.cur=None; x["body"]="".join(x.pop("parts")).strip()
+                      self.scripts.append(x)
+
+          parser=ScriptParser()
+          with SRC.open("r",encoding="utf-8",errors="replace") as f:
+              while True:
+                  chunk=f.read(1024*1024)
+                  if not chunk: break
+                  parser.feed(chunk)
+          parser.close()
+          scripts=parser.scripts
+          data_scripts=[s for s in scripts if s["id"].startswith("data-")]
+          asset_scripts=[s for s in scripts if s["id"].startswith("asset-")]
+          runtime_scripts=[]
+          # A second lightweight pass extracts all non-data/non-asset inline JS for resolver review.
+          class RuntimeParser(HTMLParser):
+              def __init__(self): super().__init__(convert_charrefs=False); self.active=False; self.parts=[]; self.all=[]
+              def handle_starttag(self,t,a):
+                  if t.lower()=="script":
+                      d=dict(a); self.active=not d.get("id","").startswith(("data-","asset-"))
+              def handle_data(self,x):
+                  if self.active:self.parts.append(x)
+              def handle_endtag(self,t):
+                  if t.lower()=="script" and self.active:
+                      self.all.append("".join(self.parts)); self.parts=[]; self.active=False
+          rp=RuntimeParser()
+          with SRC.open("r",encoding="utf-8",errors="replace") as f:
+              while True:
+                  chunk=f.read(1024*1024)
+                  if not chunk:break
+                  rp.feed(chunk)
+          rp.close()
+          runtime="\n\n".join(rp.all)
+          (OUT/"MRCP_RUNTIME_SOURCE.js").write_text(runtime,encoding="utf-8")
+
+          runtime_terms=["assetURI","assetKeys","glyphAtlases","data.assets","currentData.assets","new Proxy","Proxy(","getElementById","questionImages","q.imgs","imgs"]
+          runtime_windows=[]
+          for term in runtime_terms:
+              for m in list(re.finditer(re.escape(term),runtime,re.I))[:40]:
+                  runtime_windows.append({"term":term,"offset":m.start(),"context":runtime[max(0,m.start()-900):min(len(runtime),m.start()+1800)]})
+
+          decoded_data=[]; data_errors=[]; asset_index={}; asset_errors=[]
+          duplicate_script_ids=[]
+          seen=set()
+          for s in data_scripts:
+              if s["id"] in seen: duplicate_script_ids.append(s["id"])
+              seen.add(s["id"])
+              try:
+                  raw=unpack(s["body"],s["enc"]); plain=gzip.decompress(raw)
+                  obj=json.loads(plain.decode("utf-8"))
+                  if not isinstance(obj,dict): raise ValueError("decoded root is not an object")
+                  decoded_data.append((s["id"],obj))
+              except Exception as e:data_errors.append({"id":s["id"],"error":str(e)})
+
+          for s in asset_scripts:
+              if s["id"] in asset_index: duplicate_script_ids.append(s["id"])
+              try:
+                  raw=unpack(s["body"],s["enc"])
+                  mime=s["mime"] or "application/octet-stream"
+                  info={"id":s["id"],"mime":mime,"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),"decode":"PASS"}
+                  try:
+                      im=Image.open(BytesIO(raw)); info.update({"format":im.format,"width":im.width,"height":im.height,"frames":getattr(im,"n_frames",1)})
+                      im.verify(); info["image_validation"]="PASS"
+                  except Exception as e:
+                      info["image_validation"]="FAIL"; info["image_error"]=str(e)
+                  asset_index[s["id"]]=info
+              except Exception as e:
+                  asset_errors.append({"id":s["id"],"error":str(e)})
+                  asset_index[s["id"]]={"id":s["id"],"decode":"FAIL","error":str(e)}
+
+          # Resolve possible aliases from each chunk's serialized asset map and its assetKeys.
+          q_rows=[]; image_refs=[]; map_shapes=[]; question_ids=[]
+          field_frequency=Counter(); root_key_frequency=Counter()
+          alias_counter=Counter(); resolution_rows=[]
+          sample_images=[]
+          for chunk_id,obj in decoded_data:
+              root_key_frequency.update(obj.keys())
+              qs=obj.get("questions",[])
+              if not isinstance(qs,list): qs=[]
+              keys=obj.get("assetKeys",[])
+              if not isinstance(keys,list): keys=[]
+              local_assets=obj.get("assets",{})
+              map_shapes.append({"chunk":chunk_id,"assets_type":type(local_assets).__name__,"assets_count":len(local_assets) if isinstance(local_assets,(dict,list)) else None,"assetKeys_count":len(keys),"root_keys":sorted(obj.keys())})
+              # Flatten mapping representations without assuming a single schema.
+              alias_map={}
+              if isinstance(local_assets,dict):
+                  alias_map={str(k):v for k,v in local_assets.items()}
+              elif isinstance(local_assets,list):
+                  for entry in local_assets:
+                      if isinstance(entry,dict):
+                          k=entry.get("key",entry.get("id",entry.get("name")))
+                          v=entry.get("value",entry.get("asset",entry.get("src")))
+                          if k is not None:alias_map[str(k)]=v
+              # Some payloads carry parallel arrays; record shape, don't invent pairing beyond equal-length arrays.
+              asset_id_set={str(k) for k in keys}
+              for qi,q in enumerate(qs):
+                  if not isinstance(q,dict):continue
+                  field_frequency.update(q.keys())
+                  qid=str(q.get("id",""))
+                  question_ids.append(qid)
+                  imgs=q.get("imgs",[])
+                  if imgs is None:imgs=[]
+                  if not isinstance(imgs,list):imgs=[imgs]
+                  q_rows.append({"chunk":chunk_id,"question_id":qid,"question_text":str(q.get("q",""))[:300],"has_images":bool(imgs),"image_count":len(imgs),"has_explanation":bool(q.get("e") or q.get("mergedExplanationHtml")),"source":str(q.get("source",""))[:120]})
+                  for pos,ref in enumerate(imgs):
+                      refstr=str(ref)
+                      candidates=[]
+                      # Direct script id or exact key from assetKeys.
+                      if refstr.startswith("asset-"): candidates.append(refstr)
+                      else:
+                          candidates.extend(["asset-"+refstr,refstr])
+                      mapped=alias_map.get(refstr)
+                      mapped_values=[]
+                      if isinstance(mapped,str): mapped_values=[mapped]
+                      elif isinstance(mapped,dict):
+                          for k in ("key","id","asset","assetKey","src","value","uri","data"): 
+                              if isinstance(mapped.get(k),str):mapped_values.append(mapped[k])
+                      elif isinstance(mapped,list):mapped_values.extend(x for x in mapped if isinstance(x,str))
+                      for mv in mapped_values:
+                          candidates.extend([mv, "asset-"+mv.lstrip("asset-") if not mv.startswith("asset-") else mv])
+                      # Check keys that may themselves be the full asset script id.
+                      for candidate in list(candidates):
+                          if candidate in asset_id_set and not candidate.startswith("asset-"): candidates.append("asset-"+candidate)
+                      resolved=next((c for c in candidates if c in asset_index and asset_index[c].get("decode")=="PASS"),None)
+                      if resolved:
+                          status="RESOLVED"
+                      elif any(c in asset_index for c in candidates):
+                          status="ASSET_DECODE_FAILED"
+                          resolved=next((c for c in candidates if c in asset_index),None)
+                      elif mapped is not None:
+                          status="ALIAS_PRESENT_TARGET_UNRESOLVED"
+                      else:
+                          status="UNRESOLVED"
+                      alias_counter[status]+=1
+                      row={"chunk":chunk_id,"question_id":qid,"question_index":qi,"image_index":pos,"question_image_key":refstr,"local_map_value":mapped,"candidate_asset_ids":list(dict.fromkeys(candidates))[:20],"resolved_asset_script_id":resolved,"status":status}
+                      resolution_rows.append(row); image_refs.append(row)
+                      if resolved and len(sample_images)<36:
+                          try:
+                              s_asset=next((s for s in asset_scripts if s["id"]==resolved),None)
+                              if s_asset:
+                                  raw=unpack(s_asset["body"],s_asset["enc"])
+                                  im=Image.open(BytesIO(raw)).convert("RGB")
+                                  im.thumbnail((320,240))
+                                  sample_images.append((f"{qid} | {refstr[:36]}",im.copy()))
+                          except Exception:pass
+
+          # Save comprehensive tabular outputs.
+          def write_csv(name,rows):
+              if not rows:return
+              with (OUT/name).open("w",newline="",encoding="utf-8-sig") as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0].keys()));w.writeheader()
+                  for r in rows:w.writerow({k:json.dumps(v,ensure_ascii=False) if isinstance(v,(dict,list)) else v for k,v in r.items()})
+          write_csv("MRCP_QUESTION_INVENTORY.csv",q_rows)
+          write_csv("MRCP_QUESTION_IMAGE_RESOLUTION.csv",resolution_rows)
+          write_csv("MRCP_ASSET_INVENTORY.csv",list(asset_index.values()))
+          write_csv("MRCP_DATA_CHUNK_INVENTORY.csv",map_shapes)
+
+          if sample_images:
+              cell_w,cell_h=340,280
+              cols=3; rows=(len(sample_images)+cols-1)//cols
+              sheet=Image.new("RGB",(cols*cell_w,rows*cell_h),"white")
+              draw=ImageDraw.Draw(sheet)
+              for i,(label,im) in enumerate(sample_images):
+                  x=(i%cols)*cell_w;y=(i//cols)*cell_h
+                  sheet.paste(im,(x,y+24));draw.text((x+4,y+4),label[:52],fill="black")
+              sheet.save(OUT/"MRCP_IMAGE_SAMPLE_MONTAGE.jpg",quality=88)
+
+          total_q=sum(len(o.get("questions",[])) for _,o in decoded_data if isinstance(o.get("questions",[]),list))
+          q_with_images=sum(1 for r in q_rows if r["has_images"])
+          unique_qids=len(set(question_ids))
+          status_counts=dict(alias_counter)
+          summary={
+            "source_bytes":SRC.stat().st_size,"source_sha256":hashlib.sha256(SRC.read_bytes()).hexdigest(),
+            "script_tags_of_interest":len(scripts),"runtime_script_count":len(rp.all),
+            "data_chunks_found":len(data_scripts),"data_chunks_decoded":len(decoded_data),"data_chunk_errors":data_errors,
+            "question_count":total_q,"question_ids_unique":unique_qids,"duplicate_question_ids":len(question_ids)-unique_qids,
+            "questions_with_images":q_with_images,"questions_without_images":len(q_rows)-q_with_images,
+            "question_image_reference_count":len(image_refs),"question_image_resolution_status":status_counts,
+            "asset_scripts_found":len(asset_scripts),"asset_scripts_decoded":sum(1 for x in asset_index.values() if x.get("decode")=="PASS"),
+            "asset_decode_errors":asset_errors,"image_validation_failures":sum(1 for x in asset_index.values() if x.get("image_validation")=="FAIL"),
+            "asset_ids_unique":len(asset_index),"duplicate_script_ids":duplicate_script_ids,
+            "question_fields_frequency":dict(field_frequency),"root_field_frequency":dict(root_key_frequency),
+            "chunk_asset_map_shapes":map_shapes,"asset_id_sample":list(asset_index)[:100],
+            "resolver_source_windows":runtime_windows,
+            "notes":[
+              "Every q.imgs reference from every successfully decoded question is included in the resolution CSV.",
+              "Resolution checks direct asset script IDs, asset- prefixed IDs, and values exposed by a serialized per-chunk assets map.",
+              "The embedded runtime source windows are included so unresolved cases can be checked against the actual browser resolver.",
+              "An unresolved key is not automatically proof that the image is absent; it may be transformed by runtime code or use a separate atlas path.",
+              "The source release is verified by SHA-256 and is never modified."
+            ]
+          }
+          (OUT/"MRCP_COMPREHENSIVE_AUDIT.json").write_text(json.dumps(summary,ensure_ascii=False,indent=2),encoding="utf-8")
+          lines=[
+            "MRCP COMPREHENSIVE AUDIT","="*78,
+            f"Source bytes: {summary['source_bytes']}",f"Source SHA256: {summary['source_sha256']}",
+            f"Data chunks: {len(data_scripts)} found / {len(decoded_data)} decoded / {len(data_errors)} errors",
+            f"Questions: {total_q} | unique IDs: {unique_qids} | duplicate IDs: {len(question_ids)-unique_qids}",
+            f"Questions with imgs: {q_with_images} | without imgs: {len(q_rows)-q_with_images}",
+            f"Image references: {len(image_refs)}",
+            f"Image resolution statuses: {json.dumps(status_counts,ensure_ascii=False)}",
+            f"Asset scripts: {len(asset_scripts)} found / {summary['asset_scripts_decoded']} decoded",
+            f"Image validation failures: {summary['image_validation_failures']}",
+            f"Duplicate script IDs: {len(duplicate_script_ids)}",
+            "","QUESTION FIELD FREQUENCY"]
+          lines += [f"{k}: {v}" for k,v in field_frequency.most_common()]
+          lines += ["","DATA ERRORS"]+[json.dumps(x,ensure_ascii=False) for x in data_errors]
+          lines += ["","ASSET ERRORS"]+[json.dumps(x,ensure_ascii=False) for x in asset_errors]
+          lines += ["","UNRESOLVED IMAGE REFERENCES (first 250)"]
+          lines += [json.dumps(x,ensure_ascii=False) for x in [r for r in resolution_rows if r["status"]!="RESOLVED"][:250]]
+          lines += ["","LOCAL ASSET MAP SHAPES"]+[json.dumps(x,ensure_ascii=False) for x in map_shapes]
+          lines += ["","Full JSON, CSV inventories, runtime JS and image montage are included in this artifact."]
+          (OUT/"MRCP_COMPREHENSIVE_AUDIT.txt").write_text("\n".join(lines),encoding="utf-8")
+          print("\n".join(lines[:30]))
+          print("COMPREHENSIVE AUDIT FINISHED")
+          PY
+          python comprehensive_audit.py
+
+      - name: Upload all audit outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: mrcp-comprehensive-audit
+          path: audit/
+          if-no-files-found: error
+          retention-days: 30
