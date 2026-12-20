@@ -1,0 +1,18 @@
+{
+  "id": "update-2026-12-20",
+  "enabled": true,
+  "badge": "تحديث جديد",
+  "title": "الإصدار الجديد من MedVault متوفر 🚀",
+  "subtitle": "ميزات جديدة وتحسينات في المجتمع",
+  "message": "حمّل آخر إصدار من الروابط أدناه، ثم ثبّته فوق النسخة الحالية دون حذفها حتى تبقى بياناتك.\n\n• ملفات حتى 100 ميجابايت\n• رسائل جماعية بالوسائط\n• تحسينات في الأداء والاستقرار",
+  "image": "https://raw.githubusercontent.com/almnsob001-gif/junior-Doctor-data-1/main/updates/banner.jpg",
+  "video": "https://raw.githubusercontent.com/almnsob001-gif/junior-Doctor-data-1/main/updates/whats-new.mp4",
+  "buttons": [
+    { "text": "تحميل التحديث من تيليجرام", "url": "https://t.me/YOUR_CHANNEL/123" },
+    { "text": "تحميل من Google Drive", "url": "https://drive.google.com/file/d/FILE_ID/view" },
+    { "text": "تفاصيل الإصدار", "url": "https://github.com/almnsob001-gif/junior-Doctor-data-1/releases", "style": "secondary" }
+  ],
+  "expires": "2027-03-31",
+  "show_to_versions_below": 99999,
+  "dismissible": true
+}
