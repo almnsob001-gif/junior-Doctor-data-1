@@ -1,0 +1,8 @@
+{
+  "cards": [
+    { "enabled": true, "audience": "owner", "place": "both", "title": "تجربة صفحة من GitHub", "text": "تظهر لك وحدك كمالك", "button": "افتح", "type": "page", "url": "feature.html" },
+    { "enabled": false, "title": "إعلان", "text": "نص الإعلان", "button": "فتح الرابط", "type": "link", "url": "https://github.com/almnsob001-gif/junior-Doctor-data-1" },
+    { "enabled": false, "place": "menu", "title": "المجموعة العامة", "text": "", "button": "", "type": "room", "url": "general" },
+    { "enabled": false, "title": "تواصل معنا", "text": "راسل مالك المجتمع", "button": "فتح", "type": "owner", "url": "" }
+  ]
+}
