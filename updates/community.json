@@ -1,0 +1,6 @@
+{
+  "cards": [
+    { "enabled": false, "title": "إعلان", "text": "نص الإعلان", "button": "فتح الرابط", "type": "link", "url": "https://github.com/almnsob001-gif/junior-Doctor-data-1" },
+    { "enabled": false, "title": "ميزة جديدة", "text": "وصف قصير", "button": "افتح", "type": "page", "url": "https://raw.githubusercontent.com/almnsob001-gif/junior-Doctor-data-1/main/updates/feature.html" }
+  ]
+}
